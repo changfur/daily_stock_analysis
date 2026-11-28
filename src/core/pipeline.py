@@ -1489,7 +1489,7 @@ class StockAnalysisPipeline:
                 is_non_intraday_phase = (
                     isinstance(market_phase_context, dict)
                     and phase_ctx.get('is_partial_bar') is False
-                    and phase_ctx.get('phase') in ('postmarket', 'closed', 'non_trading_day', 'premarket')
+                    and phase_ctx.get('phase') in ('postmarket', 'closed', 'non_trading', 'non_trading_day', 'premarket')
                 )
                 daily_bar_already_finalized = (
                     is_non_intraday_phase

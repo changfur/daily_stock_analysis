@@ -2230,8 +2230,8 @@ class TestTelegramSender(unittest.TestCase):
         rendered = payload["text"]
         self.assertIn("日報", rendered)
         self.assertIn("📊 分析結果摘要", rendered)
-        self.assertIn("| 股票 | 訊號 |", rendered)
-        self.assertIn("強勢", rendered)
+        self.assertIn("• 600519：強勢", rendered)
+        self.assertNotIn("| --- |", rendered)
         self.assertIn("[詳情](https://example.com/report)", rendered)
         self.assertNotIn("# 日報", rendered)
 

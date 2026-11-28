@@ -1421,8 +1421,8 @@ def validate_sniper_price_sanity(
 
     warnings: List[str] = []
     inverted = False
+    entries = [("ideal_buy", ideal_buy), ("secondary_buy", secondary_buy)]
     if is_buy:
-        entries = [("ideal_buy", ideal_buy), ("secondary_buy", secondary_buy)]
         for entry_name, entry in entries:
             if entry is None:
                 continue
@@ -1443,6 +1443,13 @@ def validate_sniper_price_sanity(
             reward_risk = (take_profit - ref_entry) / (ref_entry - stop_loss)
             if reward_risk < 1.0:
                 warnings.append("reward_risk_below_1")
+    else:
+        for entry_name, entry in entries:
+            if entry is None:
+                continue
+            if stop_loss is not None and stop_loss >= entry:
+                warnings.append(f"stop_loss_above_{entry_name}")
+                inverted = True
 
     if inverted and dash is None:
         result.dashboard = {}
@@ -6039,27 +6046,39 @@ If the stock name shown above is "Stock {code}" or incorrect, **state the correc
 4. ❓ 消息面有无重大利空或与技能结论冲突的信息？
 5. ❓ 若结论成立，具体触发条件、止损位、观察点分别是什么？
 """
+        stock_market = detect_market(code) or ""
+
         if english:
+            currency_rule_en = (
+                "\n- **Currency unit**: quote all price levels (buy, stop-loss, target, support/resistance) in USD (`$` or `USD`)"
+                if stock_market == "us"
+                else ""
+            )
             prompt += f"""
 
 ### Decision Dashboard requirements:
 - **Stock name**: must output the correct company name (e.g. "Apple" rather than "Stock AAPL")
 - **Core conclusion**: say clearly in one sentence whether to buy, sell or wait
 - **Position-specific advice**: what to do without a position vs. what to do as a holder
-- **Concrete sniper levels**: buy price, stop-loss price, target price (to two decimals)
+- **Concrete sniper levels**: buy price, stop-loss price, target price (to two decimals); strictly satisfy `stop_loss < buy_price < take_profit` (and long stop-loss must be below current close)—never label an MA above current price as pullback support or stop-loss{currency_rule_en}
 - **Checklist**: mark each item with ✅/⚠️/❌
 - **News time compliance**: `latest_news`, `risk_alerts` and `positive_catalysts` must not contain information older than the last {news_window_days} days or with an unknown date
 - **Technical consistency**: never use mutually exclusive conclusions such as "bearish alignment" and "bullish alignment" as valid evidence at the same time; if fundamentals/events conflict with technicals, state explicitly "event-led, technicals not yet confirmed" or "fundamentals lean positive, but technicals are not yet confirmed"
 
 Output the complete Decision Dashboard in JSON format."""
         else:
+            currency_rule_zh = (
+                "\n- **币别单位（强制）**：本标的为美股，所有点位（买入价、止损价、目标价、支撑/压力位）必须统一使用“美元”（或 `$`），严禁写作“元”"
+                if stock_market == "us"
+                else ""
+            )
             prompt += f"""
 
 ### 决策仪表盘要求：
 - **股票名称**：必须输出正确的中文全称（如"贵州茅台"而非"股票600519"）
 - **核心结论**：一句话说清该买/该卖/该等
 - **持仓分类建议**：空仓者怎么做 vs 持仓者怎么做
-- **具体狙击点位**：买入价、止损价、目标价（精确到分）
+- **具体狙击点位**：买入价、止损价、目标价（精确到分）；必须严格满足 `止损价 < 买入价 < 目标价`（做多止损价亦须低于当前收盘价），若现价已低于均线，严禁把高于现价的均线写成“回踩支撑”或止损位{currency_rule_zh}
 - **检查清单**：每项用 ✅/⚠️/❌ 标记
 - **消息面时间合规**：`latest_news`、`risk_alerts`、`positive_catalysts` 不得包含超出近{news_window_days}日或时间未知的信息
 - **技术面一致性**：严禁把“空头排列”和“多头排列”等互斥结论同时当作有效依据；若基本面/事件面与技术面冲突，必须明确写“事件先行、技术待确认”或“基本面偏多，但技术面尚未确认”

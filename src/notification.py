@@ -1535,12 +1535,26 @@ class NotificationService(
                         turnover_str = str(raw_turnover).strip() if raw_turnover is not None else 'N/A'
                         if not turnover_str:
                             turnover_str = 'N/A'
+                        snap_turnover = (
+                            result.market_snapshot.get('turnover_rate')
+                            if isinstance(getattr(result, 'market_snapshot', None), dict)
+                            else None
+                        )
+                        snap_turnover_missing = snap_turnover in (None, '', 'N/A')
                         if turnover_str.endswith('%'):
                             turnover_display = turnover_str
+                            try:
+                                if snap_turnover_missing and float(turnover_str[:-1].strip()) == 0.0:
+                                    turnover_display = 'N/A'
+                            except (TypeError, ValueError):
+                                pass
                         else:
                             try:
-                                float(turnover_str)
-                                turnover_display = f"{turnover_str}%"
+                                parsed_turn = float(turnover_str)
+                                if snap_turnover_missing and parsed_turn == 0.0:
+                                    turnover_display = 'N/A'
+                                else:
+                                    turnover_display = f"{turnover_str}%"
                             except (TypeError, ValueError):
                                 turnover_display = turnover_str
                         report_lines.extend([

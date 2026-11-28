@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [改进] Telegram 推送（`src/notification_sender/telegram_sender.py`）自动将 Markdown 表格转为手机端易读的「栏位：数值」条列（解决宽表折行错位问题，不影响原始 `.md` 报告），并将行首 `* ` 列表符先转为 `• `，修复大盘复盘因奇数个 `*` 触发 Telegram Markdown 解析失败而退回纯文本的问题。
+- [修复] 狙击点位校验（`validate_sniper_price_sanity`）扩展至「持有/观望/减仓」报告拦截 `止损价 >= 买入价` 倒挂并前置警示，同时在分析 Prompt 补充点位自洽与美股统一使用「美元」币别的硬约束。
+- [修复] 修正非交易日（`MarketPhase.NON_TRADING = 'non_trading'`）判断键名，避免周末/假日运行时误覆盖已定稿日线为 `is_estimated`（消除误报 `technical: partial`）；当标的原始快照无换手率（如 ETF）时，抑制 LLM 编造的 `0.0%` 换手率并统一展示为 `N/A`。
 - [修复] 修复 `TwInstitutionalFetcher._collect_twse_recent_tables` 在多线程并发（`MAX_WORKERS > 1`）二次缓存检查路径中于 `self._lock` 内重入调用 `_read_cache()` 导致的自死锁问题，并补充多线程并发回归测试。
 - [修复] 修复台股（`.TW`/`.TWO`）新闻搜索落入 A 股 `上交所/深交所/cninfo` 查询分支的问题，新增台股专用繁体多维搜索词（自动剥离 `.TW`/`.TWO` 后缀，聚焦重讯、法说会、月营收、外资目标价与除息）并将证交所、柜买中心、公开资讯观测站纳入官方可信来源。
 - [新功能] 台股个股分析免密钥接入证交所/柜买中心官方月营收 OpenAPI（`t187ap05_L` / `mopsfin_t187ap05_O`，全市场一次缓存、ETF 自动跳过），在 Prompt 中注入当月营收、月增率 (MoM)、年增率 (YoY)、累计年增率与官方备注。

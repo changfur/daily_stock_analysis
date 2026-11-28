@@ -463,19 +463,124 @@ class TelegramSender:
             logger.error("Telegram image send exception: %s", e)
             return False
 
+    @staticmethod
+    def _is_markdown_table_separator(line: str) -> bool:
+        stripped = line.strip()
+        if "|" not in stripped:
+            return False
+        cells = [c.strip() for c in stripped.strip("|").split("|")]
+        if len(cells) < 2:
+            return False
+        return all(bool(re.fullmatch(r":?-{3,}:?", c)) for c in cells)
+
+    @staticmethod
+    def _split_markdown_table_row(line: str) -> list[str]:
+        return [c.strip() for c in line.strip().strip("|").split("|")]
+
+    @classmethod
+    def _format_markdown_table_for_mobile(cls, headers: list[str], rows: list[list[str]]) -> list[str]:
+        """Render a Markdown table into mobile-readable bullet lines for Telegram."""
+        if not headers or not rows:
+            return []
+        col_count = len(headers)
+        out: list[str] = []
+
+        # 2-column key-value tables (e.g. 價格指標 / 操作點位 / 持倉建議)
+        if col_count == 2:
+            for row in rows:
+                key = row[0] if len(row) > 0 else ""
+                val = row[1] if len(row) > 1 else ""
+                if key and val:
+                    out.append(f"• {key}：{val}")
+                elif key or val:
+                    out.append(f"• {key or val}")
+            return out
+
+        # Single-row wide tables (e.g. 當日行情 10 欄 / 財務摘要 / 股東回報 / 盤中決策護欄)
+        if len(rows) == 1:
+            row = rows[0]
+            pairs: list[str] = []
+            for idx, header in enumerate(headers):
+                val = row[idx] if idx < len(row) else ""
+                if not header and not val:
+                    continue
+                pairs.append(f"{header}：{val}" if header else val)
+            buf: list[str] = []
+            for pair in pairs:
+                if len(pair) > 22:
+                    if buf:
+                        out.append("• " + "｜".join(buf))
+                        buf = []
+                    out.append(f"• {pair}")
+                else:
+                    buf.append(pair)
+                    if len(buf) == 2:
+                        out.append("• " + "｜".join(buf))
+                        buf = []
+            if buf:
+                out.append("• " + "｜".join(buf))
+            return out
+
+        # Multi-row multi-column tables (e.g. 歷史訊號對比)
+        for row in rows:
+            parts: list[str] = []
+            for idx, header in enumerate(headers):
+                val = row[idx] if idx < len(row) else ""
+                if header and val:
+                    parts.append(f"{header}：{val}")
+                elif val:
+                    parts.append(val)
+            if parts:
+                out.append("• " + "｜".join(parts))
+        return out
+
+    @classmethod
+    def _convert_markdown_tables_to_mobile_lines(cls, text: str) -> str:
+        """Replace Markdown pipe tables with mobile-friendly bullet blocks."""
+        lines = text.splitlines()
+        output: list[str] = []
+        i = 0
+        n = len(lines)
+        while i < n:
+            if (
+                i + 1 < n
+                and "|" in lines[i]
+                and cls._is_markdown_table_separator(lines[i + 1])
+            ):
+                headers = cls._split_markdown_table_row(lines[i])
+                j = i + 2
+                rows: list[list[str]] = []
+                while j < n and lines[j].strip().startswith("|") and "|" in lines[j].strip()[1:]:
+                    rows.append(cls._split_markdown_table_row(lines[j]))
+                    j += 1
+                if rows:
+                    output.extend(cls._format_markdown_table_for_mobile(headers, rows))
+                    i = j
+                    continue
+            output.append(lines[i])
+            i += 1
+        return "\n".join(output)
+
     def _convert_to_telegram_markdown(self, text: str) -> str:
         """
         将标准 Markdown 转换为 Telegram 支持的格式
 
         Telegram Markdown 限制：
         - 不支持 # 标题
-        - 使用 *bold* 而非 **bold**
+        - 不支持 Markdown 表格（转为手机易读的「栏位：数值」条列）
+        - 使用 *bold* 而非 **bold**（先将行首 * 列表符转为 •，避免奇数个 * 导致解析退回纯文本）
         - 使用 _italic_
         """
         result = strip_hidden_markdown_metadata(text)
 
         # 移除 # 标题标记（Telegram 不支持）
         result = re.sub(r'^#{1,6}\s+', '', result, flags=re.MULTILINE)
+
+        # 将 Markdown 表格转为手机端易读的「栏位：数值」条列
+        result = self._convert_markdown_tables_to_mobile_lines(result)
+
+        # 行首 `* ` 列表项先转为 `• `，避免与下方 **bold** -> *bold* 冲突导致 Telegram Markdown 解析失败
+        result = re.sub(r'^[ \t]*\*\s+', '• ', result, flags=re.MULTILINE)
 
         # 转换 **bold** 为 *bold*
         result = re.sub(r'\*\*(.+?)\*\*', r'*\1*', result)

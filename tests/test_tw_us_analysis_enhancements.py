@@ -493,6 +493,185 @@ class TestUpcomingEventsConsensusAndUsIndices(unittest.TestCase):
         self.assertEqual(seen_codes, ["SPX", "IXIC", "DJI", "SOX", "RUT", "VIX"])
 
 
+class TestTelegramFormattingAndReportSanityFixes(unittest.TestCase):
+    def test_telegram_converts_markdown_tables_and_asterisk_bullets_cleanly(self):
+        from src.notification_sender.telegram_sender import TelegramSender
+
+        sender = TelegramSender.__new__(TelegramSender)
+        raw_md = "\n".join([
+            "### 📈 當日行情",
+            "",
+            "| 收盤 | 昨收 | 開盤 | 最高 | 最低 | 漲跌幅 |",
+            "|------|------|------|------|------|-------|",
+            "| 3680.00 | 3705.00 | 3725.00 | 3740.00 | 3595.00 | -0.67% |",
+            "",
+            "| 價格指標 | 當前價 |",
+            "|---------|------|",
+            "| 當前價 | 3680.0 |",
+            "| MA5 | 3753.0 |",
+            "",
+            "*   **領漲主力（費半與納指）**：費城半導體指數大漲 4.7%",
+        ])
+        out = sender._convert_to_telegram_markdown(raw_md)
+        self.assertNotIn("|------|", out)
+        self.assertIn("• 收盤：3680.00｜昨收：3705.00", out)
+        self.assertIn("• 開盤：3725.00｜最高：3740.00", out)
+        self.assertIn("• 當前價：3680.0", out)
+        self.assertIn("• MA5：3753.0", out)
+        # Bullet line must have balanced * pairs so Telegram legacy Markdown won't fail
+        bullet_line = next(line for line in out.splitlines() if "領漲主力" in line)
+        self.assertTrue(bullet_line.startswith("• *領漲主力"))
+        self.assertEqual(bullet_line.count("*") % 2, 0)
+
+    def test_non_buy_inverted_stop_loss_is_flagged_and_us_currency_rule_present(self):
+        from src.analyzer import AnalysisResult, validate_sniper_price_sanity
+
+        res = AnalysisResult(
+            code="2454.TW",
+            name="聯發科",
+            sentiment_score=55,
+            trend_prediction="震荡",
+            operation_advice="持有",
+            decision_type="hold",
+            dashboard={
+                "battle_plan": {
+                    "sniper_points": {
+                        "ideal_buy": "3753.00元",
+                        "stop_loss": "3756.75元",
+                        "take_profit": "3900.00元",
+                    }
+                },
+                "intelligence": {"risk_alerts": ["原有风险"]},
+            },
+        )
+        warnings = validate_sniper_price_sanity(res, {"today": {"close": 3680.0}}, emit_log=False)
+        self.assertIn("stop_loss_above_ideal_buy", warnings)
+        self.assertTrue(res.dashboard["data_perspective"]["price_sanity"]["inverted"])
+        self.assertTrue(
+            any("倒挂" in a for a in res.dashboard["intelligence"]["risk_alerts"])
+        )
+
+        analyzer = _make_analyzer()
+        fake_cfg = SimpleNamespace(news_max_age_days=3, news_strategy_profile="short")
+        us_ctx = {"code": "MRVL", "date": "2026-11-27", "today": {"close": 140.54}}
+        with patch("src.analyzer.get_config", return_value=fake_cfg):
+            zh_p = analyzer._format_prompt(us_ctx, "Marvell", report_language="zh")
+            en_p = analyzer._format_prompt(us_ctx, "Marvell", report_language="en")
+        self.assertIn("止损价 < 买入价 < 目标价", zh_p)
+        self.assertIn("必须统一使用“美元”", zh_p)
+        self.assertIn("stop_loss < buy_price < take_profit", en_p)
+        self.assertIn("USD", en_p)
+        self.assertEqual(_cjk_chars(en_p), "")
+
+    def test_etf_zero_turnover_is_suppressed_when_snapshot_turnover_missing(self):
+        from src.analyzer import AnalysisResult
+        from src.notification import NotificationService
+
+        svc = NotificationService.__new__(NotificationService)
+        svc._report_summary_only = False
+        svc._history_compare_cache = {}
+        svc._config = None
+        svc._report_show_llm_model = False
+        res = AnalysisResult(
+            code="00631L.TW",
+            name="元大台灣50正2",
+            sentiment_score=45,
+            trend_prediction="震荡",
+            operation_advice="观望",
+            decision_type="hold",
+            market_snapshot={"close": "25.40", "turnover_rate": "N/A", "volume_ratio": "0.49"},
+            dashboard={
+                "core_conclusion": {"one_sentence": "观望"},
+                "data_perspective": {
+                    "volume_analysis": {
+                        "volume_ratio": 0.49,
+                        "volume_status": "缩量",
+                        "turnover_rate": 0.0,
+                        "volume_meaning": "量能萎缩",
+                    }
+                },
+            },
+        )
+        md = svc.generate_dashboard_report([res], report_date="2026-11-28")
+        self.assertIn("换手率 N/A", md)
+        self.assertNotIn("换手率 0.0%", md)
+
+    def test_non_trading_phase_keeps_finalized_daily_bar_without_is_estimated(self):
+        from src.core.pipeline import StockAnalysisPipeline
+
+        pipe = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
+        pipe.config = SimpleNamespace(report_language="zh")
+        pipe.search_service = SimpleNamespace(news_window_days=3)
+        pipe.fetcher_manager = SimpleNamespace(
+            build_failed_fundamental_context=lambda code, reason: {"status": "failed"}
+        )
+
+        context = {
+            "code": "2330.TW",
+            "date": "2026-11-27",
+            "today": {"date": "2026-11-27", "close": 2180.0, "open": 2145.0, "high": 2180.0, "low": 2135.0, "volume": 37731100},
+            "yesterday": {"date": "2026-11-26", "close": 2145.0},
+        }
+        quote = SimpleNamespace(
+            price=2180.0,
+            open_price=2145.0,
+            high=2180.0,
+            low=2135.0,
+            pre_close=2145.0,
+            volume=37731100,
+            amount=None,
+            change_pct=1.63,
+            volume_ratio=None,
+            turnover_rate=0.16,
+            pe_ratio=None,
+            pb_ratio=None,
+            total_mv=None,
+            circ_mv=None,
+            change_60d=None,
+            source="yfinance",
+            quote_date="2026-11-27",
+            name="台積電",
+            ownership=None,
+        )
+        trend = SimpleNamespace(
+            trend_status=SimpleNamespace(value="consolidation"),
+            ma_alignment="MA5>MA10",
+            trend_strength=55,
+            bias_ma5=1.54,
+            bias_ma10=1.89,
+            volume_status=SimpleNamespace(value="shrink"),
+            volume_trend="shrink",
+            volume_ratio_5d=0.69,
+            buy_signal=SimpleNamespace(value="wait"),
+            signal_score=55,
+            signal_reasons=[],
+            risk_factors=[],
+            ma5=2147.0,
+            ma10=2139.5,
+            ma20=2213.0,
+            support_levels=[2140.0],
+            resistance_levels=[2213.0],
+        )
+        phase_ctx = {
+            "phase": "non_trading",
+            "is_trading_day": False,
+            "is_partial_bar": False,
+            "session_date": "2026-11-28",
+        }
+        enhanced = pipe._enhance_context(
+            context,
+            quote,
+            None,
+            trend,
+            "台積電",
+            fundamental_context={"status": "partial"},
+            market_phase_context=phase_ctx,
+        )
+        self.assertFalse(enhanced["today"].get("is_estimated", False))
+        self.assertEqual(enhanced["today"]["date"], "2026-11-27")
+
+
 if __name__ == "__main__":
     unittest.main()
+
 
