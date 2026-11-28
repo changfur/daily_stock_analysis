@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [新功能] 分析引擎接入四大技术与位阶维度：打通 `StockTrendAnalyzer` 已计算的 MACD(12,26,9) 与 RSI(6/12/24) 透传至 LLM Prompt；新增 Wilder `ATR(14)` 波动率与 `1.5×ATR` 动态止损缓冲参考；复用 `yfinance.info` 零额外请求提取 52 周高低区间位阶、MA50/MA200 乖离与 Beta（个股与 ETF 均适用）；新增个股相对所属市场大盘基准（`^TWII` / `^GSPC` / `^HSI` / `^N225` / `^KS11`，每市场进程内单次缓存）的近 5 日 / 20 日超额收益（RS Alpha）。
 - [改进] Telegram 推送（`src/notification_sender/telegram_sender.py`）自动将 Markdown 表格转为手机端易读的「栏位：数值」条列（解决宽表折行错位问题，不影响原始 `.md` 报告），并将行首 `* ` 列表符先转为 `• `，修复大盘复盘因奇数个 `*` 触发 Telegram Markdown 解析失败而退回纯文本的问题。
 - [修复] 狙击点位校验（`validate_sniper_price_sanity`）扩展至「持有/观望/减仓」报告拦截 `止损价 >= 买入价` 倒挂并前置警示，同时在分析 Prompt 补充点位自洽与美股统一使用「美元」币别的硬约束。
 - [修复] 修正非交易日（`MarketPhase.NON_TRADING = 'non_trading'`）判断键名，避免周末/假日运行时误覆盖已定稿日线为 `is_estimated`（消除误报 `technical: partial`）；当标的原始快照无换手率（如 ETF）时，抑制 LLM 编造的 `0.0%` 换手率并统一展示为 `N/A`。

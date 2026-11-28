@@ -671,7 +671,310 @@ class TestTelegramFormattingAndReportSanityFixes(unittest.TestCase):
         self.assertEqual(enhanced["today"]["date"], "2026-11-27")
 
 
+class TestAnalyticalQualityUpgrades(unittest.TestCase):
+    """Tests for MACD/RSI/ATR(14), 52w/MA50/MA200/Beta, and Relative Strength."""
+
+    def test_stock_trend_analyzer_computes_atr14_and_gracefully_handles_short_series(self):
+        import pandas as pd
+        from src.stock_analyzer import StockTrendAnalyzer
+
+        analyzer = StockTrendAnalyzer()
+
+        # 30 bars with constant 4-point daily range around ~100 -> ATR(14) ≈ 4.0, ATR% ≈ 4%
+        rows = []
+        for i in range(30):
+            base = 100.0 + i * 0.5
+            rows.append(
+                {
+                    "date": f"2026-10-{i + 1:02d}" if i < 28 else f"2026-11-{i - 27:02d}",
+                    "open": base - 1.0,
+                    "high": base + 2.0,
+                    "low": base - 2.0,
+                    "close": base,
+                    "volume": 100000 + i * 1000,
+                }
+            )
+        df = pd.DataFrame(rows)
+        res = analyzer.analyze(df, "2330.TW")
+        self.assertGreater(res.atr_14, 3.0)
+        self.assertLess(res.atr_14, 5.0)
+        self.assertGreater(res.atr_pct, 2.5)
+        self.assertLess(res.atr_pct, 5.0)
+        as_dict = res.to_dict()
+        self.assertEqual(as_dict["atr_14"], res.atr_14)
+        self.assertEqual(as_dict["atr_pct"], res.atr_pct)
+        self.assertIn("macd_dif", as_dict)
+        self.assertIn("rsi_6", as_dict)
+
+        # Short DataFrame (< 15 bars): ATR remains 0.0 without error
+        short_res = analyzer.analyze(df.iloc[:10].copy(), "2330.TW")
+        self.assertEqual(short_res.atr_14, 0.0)
+        self.assertEqual(short_res.atr_pct, 0.0)
+
+    def test_relative_strength_calculation_and_concurrent_benchmark_cache(self):
+        import concurrent.futures
+        import pandas as pd
+        from unittest.mock import MagicMock, patch
+        from data_provider.relative_strength import (
+            RelativeStrengthFetcher,
+            compute_relative_strength,
+        )
+
+        # Stock up +20% in 5d and 20d; bench up +5% in 5d and 20d -> RS Alpha = +15%
+        stock = [100.0] * 21
+        stock[0] = 100.0
+        stock[15] = 100.0
+        stock[20] = 120.0
+        bench = [100.0] * 21
+        bench[0] = 100.0
+        bench[15] = 100.0
+        bench[20] = 105.0
+        rs = compute_relative_strength(
+            stock,
+            bench,
+            benchmark_symbol="^TWII",
+            benchmark_name_zh="台湾加权指数",
+            benchmark_name_en="TAIEX",
+        )
+        self.assertIsNotNone(rs)
+        self.assertEqual(rs["stock_ret_5d"], 20.0)
+        self.assertEqual(rs["bench_ret_5d"], 5.0)
+        self.assertEqual(rs["rs_alpha_5d"], 15.0)
+        self.assertEqual(rs["rs_alpha_20d"], 15.0)
+        self.assertEqual(rs["regime"], "strong_outperform")
+
+        # Concurrent fetcher hits yfinance only ONCE per market benchmark
+        fetcher = RelativeStrengthFetcher(cache_ttl_seconds=600)
+        hist_df = pd.DataFrame({"Close": [100.0 + i * 0.5 for i in range(30)]})
+        fake_ticker = MagicMock()
+        fake_ticker.history.return_value = hist_df
+        fake_yf = MagicMock()
+        fake_yf.Ticker.return_value = fake_ticker
+
+        with patch.dict("sys.modules", {"yfinance": fake_yf}):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                futs = [
+                    pool.submit(fetcher.get_relative_strength, "tw", [100.0 + i for i in range(30)])
+                    for _ in range(5)
+                ]
+                results = [f.result(timeout=5) for f in futs]
+
+        self.assertEqual(len(results), 5)
+        self.assertTrue(all(r is not None and r["benchmark_symbol"] == "^TWII" for r in results))
+        self.assertEqual(fake_ticker.history.call_count, 1)
+
+        # Unsupported market returns None (fail-open)
+        self.assertIsNone(fetcher.get_relative_strength("cn", [100.0] * 30))
+
+    def test_yfinance_fundamental_adapter_extracts_long_term_position(self):
+        from unittest.mock import MagicMock, patch
+        from data_provider.yfinance_fundamental_adapter import YfinanceFundamentalAdapter
+
+        fake_info = {
+            "currency": "TWD",
+            "currentPrice": 1500.0,
+            "fiftyTwoWeekHigh": 1800.0,
+            "fiftyTwoWeekLow": 1000.0,
+            "fiftyDayAverage": 1400.0,
+            "twoHundredDayAverage": 1250.0,
+            "beta": 1.35,
+        }
+        fake_ticker = MagicMock()
+        fake_ticker.get_info.return_value = fake_info
+        fake_ticker.quarterly_income_stmt = None
+        fake_ticker.quarterly_cashflow = None
+        fake_ticker.dividends = None
+        fake_ticker.calendar = {}
+        fake_yf = MagicMock()
+        fake_yf.Ticker.return_value = fake_ticker
+
+        with patch.dict("sys.modules", {"yfinance": fake_yf}):
+            bundle = YfinanceFundamentalAdapter().get_fundamental_bundle("2454.TW")
+
+        lt = bundle["earnings"]["long_term_position"]
+        self.assertEqual(lt["week52_high"], 1800.0)
+        self.assertEqual(lt["week52_low"], 1000.0)
+        self.assertEqual(lt["drawdown_from_52w_high_pct"], -16.67)
+        self.assertEqual(lt["position_in_52w_range_pct"], 62.5)
+        self.assertEqual(lt["ma50"], 1400.0)
+        self.assertEqual(lt["bias_ma50_pct"], 7.14)
+        self.assertEqual(lt["ma200"], 1250.0)
+        self.assertEqual(lt["bias_ma200_pct"], 20.0)
+        self.assertEqual(lt["beta"], 1.35)
+        self.assertEqual(lt["currency"], "TWD")
+
+    def test_pipeline_forwards_macd_rsi_atr_and_relative_strength(self):
+        from types import SimpleNamespace
+        from src.core.pipeline import StockAnalysisPipeline
+
+        pipe = object.__new__(StockAnalysisPipeline)
+        pipe.config = SimpleNamespace(enable_realtime_quote=False)
+        pipe.search_service = SimpleNamespace(news_window_days=3)
+
+        context = {
+            "code": "2330.TW",
+            "date": "2026-11-27",
+            "today": {"date": "2026-11-27", "close": 1100.0, "ma5": 1090.0, "ma10": 1080.0, "ma20": 1060.0},
+        }
+        trend = SimpleNamespace(
+            trend_status=SimpleNamespace(value="多头排列"),
+            ma_alignment="MA5>MA10>MA20",
+            trend_strength=75,
+            bias_ma5=0.92,
+            bias_ma10=1.85,
+            volume_status=SimpleNamespace(value="缩量回调"),
+            volume_trend="缩量",
+            volume_ratio_5d=0.82,
+            buy_signal=SimpleNamespace(value="买入"),
+            signal_score=78,
+            signal_reasons=["多头排列"],
+            risk_factors=[],
+            ma5=1090.0,
+            ma10=1080.0,
+            ma20=1060.0,
+            ma60=1020.0,
+            macd_dif=12.5,
+            macd_dea=9.2,
+            macd_bar=6.6,
+            macd_status=SimpleNamespace(value="零轴上金叉"),
+            macd_signal="零轴上金叉：多头动能增强",
+            rsi_6=64.2,
+            rsi_12=59.8,
+            rsi_24=55.1,
+            rsi_status=SimpleNamespace(value="强势买入"),
+            rsi_signal="RSI强势区",
+            atr_14=28.5,
+            atr_pct=2.59,
+            support_levels=[1080.0],
+            resistance_levels=[1140.0],
+        )
+        rs = {
+            "benchmark_symbol": "^TWII",
+            "benchmark_name_zh": "台湾加权指数",
+            "benchmark_name_en": "TAIEX",
+            "stock_ret_5d": 4.2,
+            "bench_ret_5d": 1.1,
+            "rs_alpha_5d": 3.1,
+            "stock_ret_20d": 10.5,
+            "bench_ret_20d": 3.2,
+            "rs_alpha_20d": 7.3,
+            "regime": "strong_outperform",
+        }
+        enhanced = pipe._enhance_context(
+            context,
+            None,
+            None,
+            trend,
+            "台積電",
+            fundamental_context={"status": "partial"},
+            relative_strength=rs,
+        )
+        ta = enhanced["trend_analysis"]
+        self.assertEqual(ta["macd_dif"], 12.5)
+        self.assertEqual(ta["macd_status"], "零轴上金叉")
+        self.assertEqual(ta["rsi_6"], 64.2)
+        self.assertEqual(ta["atr_14"], 28.5)
+        self.assertEqual(ta["atr_pct"], 2.59)
+        self.assertEqual(enhanced["relative_strength"]["rs_alpha_20d"], 7.3)
+
+    def test_analyzer_prompt_renders_new_indicators_in_zh_en_and_etf_with_zero_cjk_in_en(self):
+        import re
+        from src.analyzer import GeminiAnalyzer
+
+        analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
+        base_context = {
+            "code": "0050.TW",
+            "stock_name": "Yuanta Taiwan 50",
+            "date": "2026-11-27",
+            "is_index_etf": True,
+            "today": {"open": 200.0, "high": 204.0, "low": 199.0, "close": 202.0, "volume": 15000000},
+            "trend_analysis": {
+                "trend_status": "Bullish",
+                "ma_alignment": "MA5>MA10>MA20",
+                "trend_strength": 72,
+                "bias_ma5": 1.1,
+                "bias_ma10": 2.3,
+                "volume_status": "Normal",
+                "volume_trend": "Steady",
+                "buy_signal": "Buy",
+                "signal_score": 74,
+                "signal_reasons": ["Bullish alignment"],
+                "risk_factors": [],
+                "macd_dif": 3.25,
+                "macd_dea": 2.10,
+                "macd_bar": 2.30,
+                "macd_status": "零轴上金叉",
+                "macd_signal": "零轴上金叉：多头动能增强",
+                "rsi_6": 66.4,
+                "rsi_12": 61.2,
+                "rsi_24": 57.0,
+                "rsi_status": "强势买入",
+                "rsi_signal": "RSI强势区",
+                "atr_14": 4.2,
+                "atr_pct": 2.08,
+            },
+            "fundamental_context": {
+                "earnings": {
+                    "data": {
+                        "long_term_position": {
+                            "week52_high": 215.0,
+                            "week52_low": 155.0,
+                            "drawdown_from_52w_high_pct": -6.05,
+                            "position_in_52w_range_pct": 78.3,
+                            "ma50": 194.5,
+                            "bias_ma50_pct": 3.86,
+                            "ma200": 182.0,
+                            "bias_ma200_pct": 10.99,
+                            "beta": 1.02,
+                        }
+                    }
+                }
+            },
+            "relative_strength": {
+                "benchmark_symbol": "^TWII",
+                "benchmark_name_zh": "台湾加权指数",
+                "benchmark_name_en": "TAIEX",
+                "stock_ret_5d": 2.8,
+                "bench_ret_5d": 1.5,
+                "rs_alpha_5d": 1.3,
+                "stock_ret_20d": 8.2,
+                "bench_ret_20d": 5.0,
+                "rs_alpha_20d": 3.2,
+                "regime": "outperform",
+            },
+        }
+
+        zh_prompt = analyzer._format_prompt(base_context, "Yuanta Taiwan 50", report_language="zh")
+        self.assertIn("MACD(12,26,9)", zh_prompt)
+        self.assertIn("DIF 3.25 / DEA 2.10 / 柱 +2.30", zh_prompt)
+        self.assertIn("RSI(6/12/24)", zh_prompt)
+        self.assertIn("66.4 / 61.2 / 57.0", zh_prompt)
+        self.assertIn("ATR(14) 波动率", zh_prompt)
+        self.assertIn("1.5×ATR 止损缓冲约 6.30", zh_prompt)
+        self.assertIn("### 中长线位阶与相对大盘强弱", zh_prompt)
+        self.assertIn("155.00 ~ 215.00", zh_prompt)
+        self.assertIn("200日年线 (MA200)", zh_prompt)
+        self.assertIn("台湾加权指数 (^TWII)", zh_prompt)
+        self.assertIn("超额 +3.20%", zh_prompt)
+
+        en_prompt = analyzer._format_prompt(base_context, "Yuanta Taiwan 50", report_language="en")
+        self.assertIn("MACD (12,26,9)", en_prompt)
+        self.assertIn("Golden Cross Above Zero", en_prompt)
+        self.assertIn("RSI (6/12/24)", en_prompt)
+        self.assertIn("Bullish Momentum (50-70)", en_prompt)
+        self.assertIn("ATR(14) Volatility", en_prompt)
+        self.assertIn("1.5x ATR stop buffer ~6.30", en_prompt)
+        self.assertIn("### Long-Term Positioning & Relative Strength", en_prompt)
+        self.assertIn("155.00 - 215.00", en_prompt)
+        self.assertIn("200-Day MA (MA200)", en_prompt)
+        self.assertIn("TAIEX (^TWII)", en_prompt)
+        self.assertIn("Alpha +3.20%", en_prompt)
+        cjk_found = re.findall(r"[\u4e00-\u9fff]", en_prompt)
+        self.assertEqual(cjk_found, [], f"Unexpected CJK chars in English prompt: {cjk_found[:10]}")
+
+
 if __name__ == "__main__":
     unittest.main()
+
 
 

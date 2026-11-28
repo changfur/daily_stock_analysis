@@ -128,6 +128,10 @@ class TrendAnalysisResult:
     rsi_status: RSIStatus = RSIStatus.NEUTRAL
     rsi_signal: str = ""              # RSI 信号描述
 
+    # ATR 波动率指标（14日平均真实波幅）
+    atr_14: float = 0.0             # ATR(14) 绝对波幅
+    atr_pct: float = 0.0            # ATR(14) / current_price * 100 (%)
+
     # 买入信号
     buy_signal: BuySignal = BuySignal.WAIT
     signal_score: int = 0            # 综合评分 0-100
@@ -167,6 +171,8 @@ class TrendAnalysisResult:
             'rsi_24': self.rsi_24,
             'rsi_status': self.rsi_status.value,
             'rsi_signal': self.rsi_signal,
+            'atr_14': self.atr_14,
+            'atr_pct': self.atr_pct,
         }
 
 
@@ -258,10 +264,42 @@ class StockTrendAnalyzer:
         # 6. RSI 分析
         self._analyze_rsi(df, result)
 
+        # 6.5 ATR(14) 波动率计算（供动态止损距离参考）
+        self._analyze_atr(df, result)
+
         # 7. 生成买入信号
         self._generate_signal(result)
 
         return result
+
+    def _analyze_atr(self, df: pd.DataFrame, result: TrendAnalysisResult, period: int = 14) -> None:
+        """Compute Wilder ATR(14) and ATR% from OHLC daily bars (fail-open)."""
+        if df is None or len(df) < period + 1:
+            return
+        if not all(col in df.columns for col in ("high", "low", "close")):
+            return
+        try:
+            high = pd.to_numeric(df["high"], errors="coerce")
+            low = pd.to_numeric(df["low"], errors="coerce")
+            close = pd.to_numeric(df["close"], errors="coerce")
+            prev_close = close.shift(1)
+            tr = pd.concat(
+                [
+                    (high - low),
+                    (high - prev_close).abs(),
+                    (low - prev_close).abs(),
+                ],
+                axis=1,
+            ).max(axis=1)
+            atr_series = tr.ewm(alpha=1.0 / period, adjust=False).mean()
+            latest_atr = float(atr_series.iloc[-1])
+            if latest_atr != latest_atr or latest_atr <= 0:
+                return
+            result.atr_14 = round(latest_atr, 4)
+            if result.current_price > 0:
+                result.atr_pct = round(latest_atr / result.current_price * 100.0, 2)
+        except Exception:
+            return
     
     def _calculate_mas(self, df: pd.DataFrame) -> pd.DataFrame:
         """计算均线"""

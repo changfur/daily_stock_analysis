@@ -5719,6 +5719,88 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 language=report_language,
             )
             consistency_notes = trend.get('prompt_consistency_notes', [])
+            _macd_status_en_map = {
+                "零轴上金叉": "Golden Cross Above Zero",
+                "金叉": "Golden Cross",
+                "多头": "Bullish",
+                "上穿零轴": "Crossing Above Zero",
+                "下穿零轴": "Crossing Below Zero",
+                "空头": "Bearish",
+                "死叉": "Death Cross",
+            }
+            _rsi_status_en_map = {
+                "超买": "Overbought (>70)",
+                "强势买入": "Bullish Momentum (50-70)",
+                "中性": "Neutral (40-60)",
+                "弱势": "Weak (30-40)",
+                "超卖": "Oversold (<30)",
+            }
+            _macd_dif = _safe_float(trend.get('macd_dif'), default=0.0)
+            _macd_dea = _safe_float(trend.get('macd_dea'), default=0.0)
+            _macd_bar = _safe_float(trend.get('macd_bar'), default=0.0)
+            _macd_status_raw = str(trend.get('macd_status') or '').strip()
+            _macd_signal_raw = str(trend.get('macd_signal') or '').strip()
+            _has_macd = (
+                abs(_macd_dif) > 0 or abs(_macd_dea) > 0 or abs(_macd_bar) > 0 or bool(_macd_status_raw)
+            )
+
+            _rsi_6 = _safe_float(trend.get('rsi_6'), default=0.0)
+            _rsi_12 = _safe_float(trend.get('rsi_12'), default=0.0)
+            _rsi_24 = _safe_float(trend.get('rsi_24'), default=0.0)
+            _rsi_status_raw = str(trend.get('rsi_status') or '').strip()
+            _rsi_signal_raw = str(trend.get('rsi_signal') or '').strip()
+            _has_rsi = _rsi_6 > 0 or _rsi_12 > 0 or _rsi_24 > 0
+
+            _atr_14 = _safe_float(trend.get('atr_14'), default=0.0)
+            _atr_pct = _safe_float(trend.get('atr_pct'), default=0.0)
+            _has_atr = _atr_14 > 0
+
+            _extra_trend_rows_en: List[str] = []
+            _extra_trend_rows_zh: List[str] = []
+            if _has_macd:
+                _macd_en_label = _macd_status_en_map.get(
+                    _macd_status_raw,
+                    _macd_status_raw if _macd_status_raw.isascii() else "",
+                )
+                _extra_trend_rows_en.append(
+                    f"| MACD (12,26,9) | DIF {_macd_dif:.2f} / DEA {_macd_dea:.2f} / Hist {_macd_bar:+.2f} | {_macd_en_label} |"
+                )
+                _macd_zh_note = _macd_signal_raw or _macd_status_raw
+                _extra_trend_rows_zh.append(
+                    f"| MACD(12,26,9) | DIF {_macd_dif:.2f} / DEA {_macd_dea:.2f} / 柱 {_macd_bar:+.2f} | {_macd_zh_note} |"
+                )
+            if _has_rsi:
+                _rsi_en_label = _rsi_status_en_map.get(
+                    _rsi_status_raw,
+                    _rsi_status_raw if _rsi_status_raw.isascii() else "",
+                )
+                _extra_trend_rows_en.append(
+                    f"| RSI (6/12/24) | {_rsi_6:.1f} / {_rsi_12:.1f} / {_rsi_24:.1f} | {_rsi_en_label} |"
+                )
+                _rsi_zh_note = _rsi_signal_raw or _rsi_status_raw
+                _extra_trend_rows_zh.append(
+                    f"| RSI(6/12/24) | {_rsi_6:.1f} / {_rsi_12:.1f} / {_rsi_24:.1f} | {_rsi_zh_note} |"
+                )
+            if _has_atr:
+                _stop_buf_15 = _atr_14 * 1.5
+                _stop_buf_pct = _atr_pct * 1.5
+                _atr_en_val = f"{_atr_14:.2f} ({_atr_pct:.2f}%)" if _atr_pct > 0 else f"{_atr_14:.2f}"
+                _atr_en_note = (
+                    f"1.5x ATR stop buffer ~{_stop_buf_15:.2f} ({_stop_buf_pct:.1f}%); size stop-loss to volatility"
+                    if _atr_pct > 0
+                    else f"1.5x ATR stop buffer ~{_stop_buf_15:.2f}"
+                )
+                _extra_trend_rows_en.append(f"| ATR(14) Volatility | {_atr_en_val} | {_atr_en_note} |")
+                _atr_zh_val = f"{_atr_14:.2f}（占比 {_atr_pct:.2f}%）" if _atr_pct > 0 else f"{_atr_14:.2f}"
+                _atr_zh_note = (
+                    f"1.5×ATR 止损缓冲约 {_stop_buf_15:.2f}（{_stop_buf_pct:.1f}%），止损距离须参考真实波动率"
+                    if _atr_pct > 0
+                    else f"1.5×ATR 止损缓冲约 {_stop_buf_15:.2f}"
+                )
+                _extra_trend_rows_zh.append(f"| ATR(14) 波动率 | {_atr_zh_val} | {_atr_zh_note} |")
+            _extra_rows_en_block = ("\n" + "\n".join(_extra_trend_rows_en)) if _extra_trend_rows_en else ""
+            _extra_rows_zh_block = ("\n" + "\n".join(_extra_trend_rows_zh)) if _extra_trend_rows_zh else ""
+
             if english:
                 signal_reasons = trend.get('signal_reasons')
                 risk_factors = trend.get('risk_factors')
@@ -5753,7 +5835,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 | Trend Strength | {trend.get('trend_strength', 0)}/100 | |
 | **{bias_label} (MA5)** | **{trend.get('bias_ma5', 0):+.2f}%** | {bias_warning} |
 | {bias_label} (MA10) | {trend.get('bias_ma10', 0):+.2f}% | |
-| Volume Status | {trend.get('volume_status', unknown_text)} | {trend.get('volume_trend', '')} |
+| Volume Status | {trend.get('volume_status', unknown_text)} | {trend.get('volume_trend', '')} |{_extra_rows_en_block}
 | System Signal | {trend.get('buy_signal', unknown_text)} | |
 | System Score | {trend.get('signal_score', 0)}/100 | |
 
@@ -5781,7 +5863,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 | 趋势强度 | {trend.get('trend_strength', 0)}/100 | |
 | **乖离率(MA5)** | **{trend.get('bias_ma5', 0):+.2f}%** | {bias_warning} |
 | 乖离率(MA10) | {trend.get('bias_ma10', 0):+.2f}% | |
-| 量能状态 | {trend.get('volume_status', unknown_text)} | {trend.get('volume_trend', '')} |
+| 量能状态 | {trend.get('volume_status', unknown_text)} | {trend.get('volume_trend', '')} |{_extra_rows_zh_block}
 | 系统信号 | {trend.get('buy_signal', unknown_text)} | |
 | 系统评分 | {trend.get('signal_score', 0)}/100 | |
 
@@ -5813,7 +5895,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 | 趋势强度 | {trend.get('trend_strength', 0)}/100 | |
 | **价格位置(MA5)** | **{trend.get('bias_ma5', 0):+.2f}%** | {bias_warning} |
 | 价格位置(MA10) | {trend.get('bias_ma10', 0):+.2f}% | |
-| 量能状态 | {trend.get('volume_status', unknown_text)} | {trend.get('volume_trend', '')} |
+| 量能状态 | {trend.get('volume_status', unknown_text)} | {trend.get('volume_trend', '')} |{_extra_rows_zh_block}
 | 系统信号 | {trend.get('buy_signal', unknown_text)} | |
 | 系统评分 | {trend.get('signal_score', 0)}/100 | |
 
@@ -5830,7 +5912,185 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 **一致性约束**：
 {chr(10).join('- ' + note for note in consistency_notes)}
 """
-        
+
+        # 添加中长线位阶（52周高低、MA50/MA200、Beta）与相对大盘强弱（RS Alpha）— 个股与 ETF 均适用
+        lt_position = (
+            earnings_data.get("long_term_position")
+            if isinstance(earnings_data, dict)
+            else None
+        )
+        rs_data = context.get("relative_strength") if isinstance(context, dict) else None
+        has_lt_position = isinstance(lt_position, dict) and any(
+            lt_position.get(k) is not None
+            for k in ("week52_high", "week52_low", "ma50", "ma200", "beta")
+        )
+        has_rs = isinstance(rs_data, dict) and (
+            rs_data.get("rs_alpha_5d") is not None or rs_data.get("rs_alpha_20d") is not None
+        )
+        if has_lt_position or has_rs:
+            lt_rows: List[str] = []
+            if has_lt_position:
+                w52_high = _safe_float(lt_position.get("week52_high"), default=math.nan)
+                w52_low = _safe_float(lt_position.get("week52_low"), default=math.nan)
+                dd_52w = _safe_float(lt_position.get("drawdown_from_52w_high_pct"), default=math.nan)
+                pos_52w = _safe_float(lt_position.get("position_in_52w_range_pct"), default=math.nan)
+                if math.isfinite(w52_high) and math.isfinite(w52_low):
+                    if english:
+                        range_parts = []
+                        if math.isfinite(dd_52w):
+                            range_parts.append(f"{dd_52w:+.2f}% from 52w high")
+                        if math.isfinite(pos_52w):
+                            zone = (
+                                "upper range"
+                                if pos_52w >= 85
+                                else ("lower range" if pos_52w <= 25 else "mid range")
+                            )
+                            range_parts.append(f"{pos_52w:.1f}% of 52w range ({zone})")
+                        lt_rows.append(
+                            f"| 52-Week Range | {w52_low:,.2f} - {w52_high:,.2f} | {'; '.join(range_parts)} |"
+                        )
+                    else:
+                        range_parts = []
+                        if math.isfinite(dd_52w):
+                            range_parts.append(f"距52周高点 {dd_52w:+.2f}%")
+                        if math.isfinite(pos_52w):
+                            zone = (
+                                "高位区"
+                                if pos_52w >= 85
+                                else ("低位区" if pos_52w <= 25 else "中位区")
+                            )
+                            range_parts.append(f"位于52周区间 {pos_52w:.1f}%（{zone}）")
+                        lt_rows.append(
+                            f"| 52周高低区间 | {w52_low:,.2f} ~ {w52_high:,.2f} | {'，'.join(range_parts)} |"
+                        )
+
+                ma50_val = _safe_float(lt_position.get("ma50"), default=math.nan)
+                bias_ma50 = _safe_float(lt_position.get("bias_ma50_pct"), default=math.nan)
+                if math.isfinite(ma50_val):
+                    if english:
+                        b50_text = f" (bias {bias_ma50:+.2f}%)" if math.isfinite(bias_ma50) else ""
+                        b50_note = (
+                            "Above 50DMA" if (math.isfinite(bias_ma50) and bias_ma50 >= 0) else "Below 50DMA"
+                        ) if math.isfinite(bias_ma50) else ""
+                        lt_rows.append(f"| 50-Day MA (MA50) | {ma50_val:,.2f}{b50_text} | {b50_note} |")
+                    else:
+                        b50_text = f"（乖离 {bias_ma50:+.2f}%）" if math.isfinite(bias_ma50) else ""
+                        b50_note = (
+                            "站上50日季线" if (math.isfinite(bias_ma50) and bias_ma50 >= 0) else "跌破50日季线"
+                        ) if math.isfinite(bias_ma50) else ""
+                        lt_rows.append(f"| 50日均线 (MA50) | {ma50_val:,.2f}{b50_text} | {b50_note} |")
+
+                ma200_val = _safe_float(lt_position.get("ma200"), default=math.nan)
+                bias_ma200 = _safe_float(lt_position.get("bias_ma200_pct"), default=math.nan)
+                if math.isfinite(ma200_val):
+                    if english:
+                        b200_text = f" (bias {bias_ma200:+.2f}%)" if math.isfinite(bias_ma200) else ""
+                        b200_note = (
+                            "Above 200DMA (long-term bullish backdrop)"
+                            if (math.isfinite(bias_ma200) and bias_ma200 >= 0)
+                            else "Below 200DMA (long-term headwind)"
+                        ) if math.isfinite(bias_ma200) else ""
+                        lt_rows.append(f"| 200-Day MA (MA200) | {ma200_val:,.2f}{b200_text} | {b200_note} |")
+                    else:
+                        b200_text = f"（乖离 {bias_ma200:+.2f}%）" if math.isfinite(bias_ma200) else ""
+                        b200_note = (
+                            "年线之上（中长期多头背景）"
+                            if (math.isfinite(bias_ma200) and bias_ma200 >= 0)
+                            else "年线之下（中长期承压）"
+                        ) if math.isfinite(bias_ma200) else ""
+                        lt_rows.append(f"| 200日年线 (MA200) | {ma200_val:,.2f}{b200_text} | {b200_note} |")
+
+                beta_val = _safe_float(lt_position.get("beta"), default=math.nan)
+                if math.isfinite(beta_val):
+                    if english:
+                        beta_note = (
+                            "High beta (high volatility)"
+                            if beta_val > 1.3
+                            else ("Low beta (defensive)" if beta_val < 0.8 else "Moderate beta")
+                        )
+                        lt_rows.append(f"| Beta | {beta_val:.2f} | {beta_note} |")
+                    else:
+                        beta_note = (
+                            "高弹性（波动大于大盘）"
+                            if beta_val > 1.3
+                            else ("低波动防御型" if beta_val < 0.8 else "与大盘波动接近")
+                        )
+                        lt_rows.append(f"| Beta 系数 | {beta_val:.2f} | {beta_note} |")
+
+            if has_rs:
+                bench_sym = str(rs_data.get("benchmark_symbol") or "").strip()
+                bench_label = (
+                    str(rs_data.get("benchmark_name_en") or bench_sym)
+                    if english
+                    else str(rs_data.get("benchmark_name_zh") or bench_sym)
+                )
+                bench_disp = f"{bench_label} ({bench_sym})" if bench_sym and bench_sym not in bench_label else bench_label
+                regime_key = str(rs_data.get("regime") or "inline")
+                regime_en_map = {
+                    "strong_outperform": "Strongly outperforming",
+                    "outperform": "Outperforming",
+                    "inline": "In line with benchmark",
+                    "underperform": "Underperforming",
+                    "strong_underperform": "Strongly underperforming",
+                }
+                regime_zh_map = {
+                    "strong_outperform": "显著跑赢大盘",
+                    "outperform": "温和跑赢大盘",
+                    "inline": "与大盘同步",
+                    "underperform": "温和跑输大盘",
+                    "strong_underperform": "显著跑输大盘",
+                }
+                regime_text = (
+                    regime_en_map.get(regime_key, "In line with benchmark")
+                    if english
+                    else regime_zh_map.get(regime_key, "与大盘同步")
+                )
+                a5 = rs_data.get("rs_alpha_5d")
+                s5 = rs_data.get("stock_ret_5d")
+                b5 = rs_data.get("bench_ret_5d")
+                if a5 is not None and s5 is not None and b5 is not None:
+                    if english:
+                        lt_rows.append(
+                            f"| 5D Relative Strength vs {bench_disp} | Stock {float(s5):+.2f}% vs Bench {float(b5):+.2f}% -> Alpha {float(a5):+.2f}% | {regime_text if rs_data.get('rs_alpha_20d') is None else ''} |"
+                        )
+                    else:
+                        lt_rows.append(
+                            f"| 近5日相对强弱 vs {bench_disp} | 个股 {float(s5):+.2f}% vs 基准 {float(b5):+.2f}% → 超额 {float(a5):+.2f}% | {regime_text if rs_data.get('rs_alpha_20d') is None else ''} |"
+                        )
+                a20 = rs_data.get("rs_alpha_20d")
+                s20 = rs_data.get("stock_ret_20d")
+                b20 = rs_data.get("bench_ret_20d")
+                if a20 is not None and s20 is not None and b20 is not None:
+                    if english:
+                        lt_rows.append(
+                            f"| 20D Relative Strength vs {bench_disp} | Stock {float(s20):+.2f}% vs Bench {float(b20):+.2f}% -> Alpha {float(a20):+.2f}% | {regime_text} |"
+                        )
+                    else:
+                        lt_rows.append(
+                            f"| 近20日相对强弱 vs {bench_disp} | 个股 {float(s20):+.2f}% vs 基准 {float(b20):+.2f}% → 超额 {float(a20):+.2f}% | {regime_text} |"
+                        )
+
+            if lt_rows:
+                lt_table = "\n".join(lt_rows)
+                if english:
+                    prompt += f"""
+### Long-Term Positioning & Relative Strength
+| Indicator | Value | Context |
+|------|------|------|
+{lt_table}
+
+> Context note: Combine 52-week range position, 200DMA stance, and relative strength (RS Alpha) to judge whether the move reflects leadership, extended chasing, lagging weakness, or oversold recovery, and size stop-loss buffers using ATR(14) above.
+"""
+                else:
+                    prompt += f"""
+### 中长线位阶与相对大盘强弱
+| 指标 | 数值 | 参考解读 |
+|------|------|------|
+{lt_table}
+
+> 综合参考：请结合 52 周位阶、年线（MA200）位置与相对大盘强弱（RS Alpha）评估当前属于“强势领涨 / 高位追高 / 弱势补跌 / 超跌修复”，并参考上方 ATR(14) 设定合理的动态止损幅度（避免止损过窄被正常日内波动洗出）。
+"""
+
         # 添加昨日对比数据
         if 'yesterday' in context:
             volume_change = context.get('volume_change_ratio', 'N/A')

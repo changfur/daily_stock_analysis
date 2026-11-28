@@ -462,6 +462,54 @@ class YfinanceFundamentalAdapter:
             result.setdefault("earnings", {})["upcoming_events"] = upcoming_events
             result["source_chain"].append("earnings.upcoming_events:yfinance")
 
+        # ---------------- long-term position (52w range, MA50/MA200, Beta) ----------------
+        lt_position: Dict[str, Any] = {}
+        spot_price = (
+            _safe_float(info.get("currentPrice"))
+            or _safe_float(info.get("regularMarketPrice"))
+            or _safe_float(info.get("previousClose"))
+        )
+        w52_high = _safe_float(info.get("fiftyTwoWeekHigh"))
+        w52_low = _safe_float(info.get("fiftyTwoWeekLow"))
+        ma50_val = _safe_float(info.get("fiftyDayAverage"))
+        ma200_val = _safe_float(info.get("twoHundredDayAverage"))
+        beta_val = _safe_float(info.get("beta"))
+
+        if w52_high is not None and w52_high > 0:
+            lt_position["week52_high"] = round(w52_high, 2)
+        if w52_low is not None and w52_low > 0:
+            lt_position["week52_low"] = round(w52_low, 2)
+        if spot_price is not None and spot_price > 0:
+            if w52_high is not None and w52_high > 0:
+                lt_position["drawdown_from_52w_high_pct"] = round(
+                    (spot_price - w52_high) / w52_high * 100.0, 2
+                )
+            if (
+                w52_high is not None
+                and w52_low is not None
+                and w52_high > w52_low > 0
+            ):
+                pos_pct = (spot_price - w52_low) / (w52_high - w52_low) * 100.0
+                lt_position["position_in_52w_range_pct"] = round(
+                    max(0.0, min(100.0, pos_pct)), 1
+                )
+        if ma50_val is not None and ma50_val > 0:
+            lt_position["ma50"] = round(ma50_val, 2)
+            if spot_price is not None and spot_price > 0:
+                lt_position["bias_ma50_pct"] = round((spot_price - ma50_val) / ma50_val * 100.0, 2)
+        if ma200_val is not None and ma200_val > 0:
+            lt_position["ma200"] = round(ma200_val, 2)
+            if spot_price is not None and spot_price > 0:
+                lt_position["bias_ma200_pct"] = round((spot_price - ma200_val) / ma200_val * 100.0, 2)
+        if beta_val is not None and -5.0 <= beta_val <= 10.0:
+            lt_position["beta"] = round(beta_val, 2)
+
+        if lt_position:
+            if dividend_currency:
+                lt_position["currency"] = dividend_currency
+            result.setdefault("earnings", {})["long_term_position"] = lt_position
+            result["source_chain"].append("earnings.long_term_position:yfinance.info")
+
         # ---------------- belong_boards (sector + industry) ----------------
         belong_boards: List[Dict[str, Any]] = []
         sector_name = str(info.get("sector") or info.get("sectorDisp") or "").strip()

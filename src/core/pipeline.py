@@ -929,6 +929,7 @@ class StockAnalysisPipeline:
 
             # Step 3: 趋势分析（基于交易理念）— 在 Agent 分支之前执行，供两条路径共用
             trend_result: Optional[TrendAnalysisResult] = None
+            relative_strength: Optional[Dict[str, Any]] = None
             try:
                 from src.services.history_loader import get_frozen_target_date
                 _mkt = get_market_for_stock(normalize_stock_code(code))
@@ -948,6 +949,19 @@ class StockAnalysisPipeline:
                         f"{log_stock_name}({code}) trend analysis: {trend_result.trend_status.name}, "
                         f"buy_signal={trend_result.buy_signal.name}, score={trend_result.signal_score}"
                     )
+                    if not is_index and _mkt and "close" in df.columns:
+                        try:
+                            rs_fetcher = getattr(self.fetcher_manager, "_relative_strength_fetcher", None)
+                            if rs_fetcher is None:
+                                from data_provider.relative_strength import RelativeStrengthFetcher
+
+                                rs_fetcher = RelativeStrengthFetcher()
+                                self.fetcher_manager._relative_strength_fetcher = rs_fetcher
+                            df_sorted = df.sort_values("date") if "date" in df.columns else df
+                            closes = pd.to_numeric(df_sorted["close"], errors="coerce").dropna().tolist()
+                            relative_strength = rs_fetcher.get_relative_strength(_mkt, closes)
+                        except Exception as rs_exc:
+                            logger.debug("[rel-strength] %s(%s) failed: %s", log_stock_name, code, rs_exc)
             except Exception as e:
                 logger.warning(f"{log_stock_name}({code}) trend analysis failed: {e}", exc_info=True)
 
@@ -1095,6 +1109,7 @@ class StockAnalysisPipeline:
                 tw_margin_trend=tw_margin_trend,
                 tw_monthly_revenue=tw_monthly_revenue,
                 adr_premium=adr_premium,
+                relative_strength=relative_strength,
             )
             enhanced_context["market_phase_context"] = market_phase_context_dict
             self._attach_daily_market_context(
@@ -1359,6 +1374,7 @@ class StockAnalysisPipeline:
         tw_margin_trend: Optional[Dict[str, Any]] = None,
         tw_monthly_revenue: Optional[Dict[str, Any]] = None,
         adr_premium: Optional[Dict[str, Any]] = None,
+        relative_strength: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         增强分析上下文
@@ -1396,6 +1412,8 @@ class StockAnalysisPipeline:
             enhanced["tw_monthly_revenue"] = dict(tw_monthly_revenue)
         if isinstance(adr_premium, dict) and adr_premium:
             enhanced["adr_premium"] = dict(adr_premium)
+        if isinstance(relative_strength, dict) and relative_strength:
+            enhanced["relative_strength"] = dict(relative_strength)
 
         # 将运行时搜索窗口透传给 analyzer，避免与全局配置重新读取产生窗口不一致
         enhanced['news_window_days'] = getattr(self.search_service, "news_window_days", 3)
@@ -1450,6 +1468,8 @@ class StockAnalysisPipeline:
         
         # 添加趋势分析结果
         if trend_result:
+            macd_status_obj = getattr(trend_result, 'macd_status', None)
+            rsi_status_obj = getattr(trend_result, 'rsi_status', None)
             enhanced['trend_analysis'] = {
                 'trend_status': trend_result.trend_status.value,
                 'ma_alignment': trend_result.ma_alignment,
@@ -1462,6 +1482,19 @@ class StockAnalysisPipeline:
                 'signal_score': trend_result.signal_score,
                 'signal_reasons': trend_result.signal_reasons,
                 'risk_factors': trend_result.risk_factors,
+                'ma60': getattr(trend_result, 'ma60', 0.0) or 0.0,
+                'macd_dif': getattr(trend_result, 'macd_dif', 0.0) or 0.0,
+                'macd_dea': getattr(trend_result, 'macd_dea', 0.0) or 0.0,
+                'macd_bar': getattr(trend_result, 'macd_bar', 0.0) or 0.0,
+                'macd_status': getattr(macd_status_obj, 'value', macd_status_obj) or '',
+                'macd_signal': getattr(trend_result, 'macd_signal', '') or '',
+                'rsi_6': getattr(trend_result, 'rsi_6', 0.0) or 0.0,
+                'rsi_12': getattr(trend_result, 'rsi_12', 0.0) or 0.0,
+                'rsi_24': getattr(trend_result, 'rsi_24', 0.0) or 0.0,
+                'rsi_status': getattr(rsi_status_obj, 'value', rsi_status_obj) or '',
+                'rsi_signal': getattr(trend_result, 'rsi_signal', '') or '',
+                'atr_14': getattr(trend_result, 'atr_14', 0.0) or 0.0,
+                'atr_pct': getattr(trend_result, 'atr_pct', 0.0) or 0.0,
             }
 
         # Issue #234：盘中分析使用实时 OHLC 与趋势 MA 覆盖 today。
