@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [新功能] 新增「周线 + 日线多周期共振」（`data_provider/weekly_trend.py`）：计算周线 MA5/MA10/MA20、周线 MACD(12,26,9)、周线 Wilder RSI(14) 及周日共振分类（如「周线多头+日线回档（顺大势分批观察）」与「周线空头+日线反弹（防死猫跳）」），注入中英文分析 Prompt（不足 10 周的次新股自动静默跳过）。
+- [新功能] 新增单轮多策略配置 `ANALYSIS_STRATEGIES`（默认留空；GitHub Actions 每日分析默认启用中长线三策略 `growth_quality,expectation_repricing,bull_trend`）：在不切换至多轮 Agent 模式的前提下保持每股仅 1 次 LLM 调用、完整保留所有台美股数据块，并在单次响应中输出结构化 `dashboard.strategy_synthesis` 多策略综合与分歧供报告渲染及后续按策略回测。
 - [修复] 修正美股/港股/日韩股在行情快照成交额与 Prompt 市值中的币别单位（`GeminiAnalyzer._format_amount` 改按市场代码显示 `亿美元` / `亿港元` / `亿日元`，不再一律显示 `亿元`）。
 - [修复] `GoogleNewsRSSSearchProvider` 在解析 RSS XML 前自动过滤 XML 1.0 非法控制字节，防止单条新闻含非法字符导致整包查询解析失败。
 - [改进] 美股大盘复盘新闻检索（`US_PROFILE` / `MarketAnalyzer.search_market_news`）优化为中性宏观与市场催化组合（`US stock market`、`Wall Street stock market`、`(Trump OR Fed) stock market`、`(川普 OR 聯準會) 美股`），并改为跨查询轮询交错合并与 URL/标题去重，避免单一议题偏置并确保各类宏观催化都能稳定进入 `news[:6]` 复盘窗口。

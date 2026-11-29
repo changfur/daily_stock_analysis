@@ -464,6 +464,7 @@ jobs:
           REPORT_LANGUAGE: ${{ vars.REPORT_LANGUAGE || secrets.REPORT_LANGUAGE || '' }}
           REPORT_SHOW_LLM_MODEL: ${{ vars.REPORT_SHOW_LLM_MODEL || secrets.REPORT_SHOW_LLM_MODEL || 'true' }}
           REPORT_HISTORY_COMPARE_N: ${{ vars.REPORT_HISTORY_COMPARE_N || secrets.REPORT_HISTORY_COMPARE_N || '3' }}
+          ANALYSIS_STRATEGIES: ${{ vars.ANALYSIS_STRATEGIES || secrets.ANALYSIS_STRATEGIES || 'growth_quality,expectation_repricing,bull_trend' }}
           CROSS_ASSET_CONTEXT_ENABLED: ${{ vars.CROSS_ASSET_CONTEXT_ENABLED || secrets.CROSS_ASSET_CONTEXT_ENABLED || 'true' }}
           SINGLE_STOCK_NOTIFY: ${{ vars.SINGLE_STOCK_NOTIFY || secrets.SINGLE_STOCK_NOTIFY || 'false' }}
           MARKET_REVIEW_ENABLED: ${{ vars.MARKET_REVIEW_ENABLED || secrets.MARKET_REVIEW_ENABLED || 'true' }}

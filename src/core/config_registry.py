@@ -4223,6 +4223,32 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         ],
         "warning_codes": [],
     },
+    "ANALYSIS_STRATEGIES": {
+        "title": "Single-Pass Analysis Strategies",
+        "description": "Comma-separated list of strategy skills evaluated in a single LLM call (without switching to multi-turn Agent mode). Leave empty to keep legacy default single-pass prompt.",
+        "category": "agent",
+        "data_type": "string",
+        "ui_control": "text",
+        "is_sensitive": False,
+        "is_required": False,
+        "is_editable": True,
+        "default_value": "",
+        "options": [],
+        "validation": {},
+        "display_order": 31,
+        "help_key": "settings.agent.ANALYSIS_STRATEGIES",
+        "examples": [
+            "ANALYSIS_STRATEGIES=",
+            "ANALYSIS_STRATEGIES=growth_quality,expectation_repricing,bull_trend",
+        ],
+        "docs": [
+            {
+                "label": "完整指南：Agent 配置",
+                "href": "https://github.com/ZhuLinsen/daily_stock_analysis/blob/main/docs/full-guide.md#环境变量完整列表",
+            },
+        ],
+        "warning_codes": [],
+    },
     "AGENT_SKILL_DIR": {
         "title": "Agent Strategy Dir",
         "description": "Directory containing agent strategy-skill definition files (YAML or SKILL.md bundles).",

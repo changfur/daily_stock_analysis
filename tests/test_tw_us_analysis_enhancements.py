@@ -951,7 +951,7 @@ class TestAnalyticalQualityUpgrades(unittest.TestCase):
         self.assertIn("66.4 / 61.2 / 57.0", zh_prompt)
         self.assertIn("ATR(14) 波动率", zh_prompt)
         self.assertIn("1.5×ATR 止损缓冲约 6.30", zh_prompt)
-        self.assertIn("### 中长线位阶与相对大盘强弱", zh_prompt)
+        self.assertIn("### 中长线位阶、周线共振与相对大盘强弱", zh_prompt)
         self.assertIn("155.00 ~ 215.00", zh_prompt)
         self.assertIn("200日年线 (MA200)", zh_prompt)
         self.assertIn("台湾加权指数 (^TWII)", zh_prompt)
@@ -964,7 +964,7 @@ class TestAnalyticalQualityUpgrades(unittest.TestCase):
         self.assertIn("Bullish Momentum (50-70)", en_prompt)
         self.assertIn("ATR(14) Volatility", en_prompt)
         self.assertIn("1.5x ATR stop buffer ~6.30", en_prompt)
-        self.assertIn("### Long-Term Positioning & Relative Strength", en_prompt)
+        self.assertIn("### Long-Term Positioning, Weekly Resonance & Relative Strength", en_prompt)
         self.assertIn("155.00 - 215.00", en_prompt)
         self.assertIn("200-Day MA (MA200)", en_prompt)
         self.assertIn("TAIEX (^TWII)", en_prompt)
@@ -1343,6 +1343,139 @@ class TestAnalyticalQualityUpgrades(unittest.TestCase):
         self.assertTrue(res.success)
         self.assertEqual(len(res.results), 1)
         self.assertIn("NVDA beats", res.results[0].title)
+
+    def test_weekly_trend_computation_resonance_and_bilingual_prompt_rendering(self):
+        import re
+        import pandas as pd
+        from unittest.mock import MagicMock, patch
+        from data_provider.weekly_trend import (
+            WeeklyTrendFetcher,
+            classify_timeframe_resonance,
+            compute_weekly_trend,
+        )
+        from src.analyzer import GeminiAnalyzer
+
+        # 35 rising weekly bars -> weekly bull, weekly MACD above zero, weekly RSI > 50
+        dates = pd.date_range("2026-01-02", periods=35, freq="W-FRI")
+        bull_df = pd.DataFrame({"close": [100.0 + i * 2.0 for i in range(35)]}, index=dates)
+        wt = compute_weekly_trend(bull_df, daily_trend_status="空头排列")
+        self.assertIsNotNone(wt)
+        self.assertEqual(wt["weekly_trend"], "bull")
+        self.assertEqual(wt["resonance"], "bull_pullback_opportunity")
+        self.assertIsNotNone(wt["w_ma20"])
+        self.assertIsNotNone(wt["w_macd_dif"])
+        self.assertIsNotNone(wt["w_rsi_14"])
+
+        # Short series (<10 weeks, e.g. newly listed ANT) returns None cleanly
+        self.assertIsNone(compute_weekly_trend(bull_df.iloc[:4]))
+        self.assertEqual(classify_timeframe_resonance("bear", "多头排列"), "bear_rebound_trap")
+        self.assertEqual(classify_timeframe_resonance("bull", "多头排列"), "bull_resonance")
+        self.assertEqual(classify_timeframe_resonance("bear", "空头排列"), "bear_resonance")
+
+        # Fetcher caches 1wk yfinance call across repeated lookups
+        fetcher = WeeklyTrendFetcher(cache_ttl_seconds=600)
+        fake_ticker = MagicMock()
+        fake_ticker.history.return_value = bull_df.rename(columns={"close": "Close"})
+        fake_yf = MagicMock()
+        fake_yf.Ticker.return_value = fake_ticker
+        with patch.dict("sys.modules", {"yfinance": fake_yf}):
+            wt1 = fetcher.get_weekly_trend("2330.TW", "tw", daily_trend_status="弱势空头")
+            wt2 = fetcher.get_weekly_trend("2330.TW", "tw", daily_trend_status="弱势空头")
+        self.assertIsNotNone(wt1)
+        self.assertEqual(wt1["resonance"], "bull_pullback_opportunity")
+        self.assertEqual(wt2["weekly_trend"], "bull")
+        self.assertEqual(fake_ticker.history.call_count, 1)
+
+        # Render in both zh and en (zero CJK in en)
+        analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
+        ctx = {
+            "code": "2330.TW",
+            "stock_name": "TSMC",
+            "date": "2026-11-27",
+            "today": {"open": 2100.0, "high": 2150.0, "low": 2090.0, "close": 2140.0, "volume": 30_000_000},
+            "weekly_trend": wt1,
+        }
+        zh_prompt = analyzer._format_prompt(ctx, "TSMC", report_language="zh")
+        self.assertIn("周线均线结构", zh_prompt)
+        self.assertIn("周线 MACD / RSI", zh_prompt)
+        self.assertIn("周日多周期共振", zh_prompt)
+        self.assertIn("顺大势逆小势", zh_prompt)
+
+        en_prompt = analyzer._format_prompt(ctx, "TSMC", report_language="en")
+        self.assertIn("Weekly Structure", en_prompt)
+        self.assertIn("Weekly MACD / RSI", en_prompt)
+        self.assertIn("Daily/Weekly Resonance", en_prompt)
+        self.assertIn("Weekly Bull + Daily Pullback", en_prompt)
+        self.assertEqual(re.findall(r"[\u4e00-\u9fff]", en_prompt), [])
+
+    def test_single_pass_analysis_strategies_inject_all_three_without_agent_mode(self):
+        from types import SimpleNamespace
+        from src.analyzer import GeminiAnalyzer
+        from src.notification import NotificationService
+        from src.analyzer import AnalysisResult
+
+        analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
+        analyzer._config_override = SimpleNamespace(
+            agent_skills=[],
+            agent_skill_dir=None,
+            analysis_strategies=["growth_quality", "expectation_repricing", "bull_trend"],
+        )
+
+        sys_zh = analyzer._get_analysis_system_prompt("zh", "2454.TW")
+        self.assertIn("成长质量", sys_zh)
+        self.assertIn("预期重估", sys_zh)
+        self.assertIn("多策略综合输出要求（单轮评估）", sys_zh)
+        self.assertIn("strategy_synthesis", sys_zh)
+        self.assertIn("growth_quality, expectation_repricing, bull_trend", sys_zh)
+
+        sys_en = analyzer._get_analysis_system_prompt("en", "NVDA")
+        self.assertIn("Multi-Strategy Synthesis Output Requirement (Single-Pass)", sys_en)
+        self.assertIn("strategy_synthesis", sys_en)
+
+        # Verify NotificationService renders the single-pass strategy_synthesis block cleanly
+        svc = object.__new__(NotificationService)
+        svc._report_summary_only = False
+        svc._history_compare_cache = {}
+        svc._config = None
+        svc._report_show_llm_model = False
+        res = AnalysisResult(
+            code="NVDA",
+            name="NVIDIA Corporation",
+            sentiment_score=58,
+            trend_prediction="震荡",
+            operation_advice="观望",
+            decision_type="hold",
+            dashboard={
+                "core_conclusion": {"one_sentence": "基本面优异但短线待企稳", "signal_type": "🟡持有观望"},
+                "intelligence": {"risk_alerts": []},
+                "battle_plan": {"sniper_points": {"stop_loss": "140美元"}},
+                "strategy_synthesis": {
+                    "final_signal": "hold",
+                    "consensus_level": "conflicting",
+                    "conflict_severity": "medium",
+                    "conflict_count": 1,
+                    "confidence": 0.68,
+                    "supporting_skills": [
+                        {"skill_id": "growth_quality", "signal": "buy", "confidence": 0.82},
+                        {"skill_id": "expectation_repricing", "signal": "buy", "confidence": 0.70},
+                    ],
+                    "opposing_skills": [
+                        {"skill_id": "bull_trend", "signal": "sell", "confidence": 0.75},
+                    ],
+                    "conflicts": [
+                        {
+                            "conflict_type": "fundamental_vs_technical",
+                            "severity": "medium",
+                            "participants": ["growth_quality", "bull_trend"],
+                        }
+                    ],
+                },
+            },
+        )
+        report = svc.generate_dashboard_report([res], report_date="2026-11-29")
+        self.assertIn("### 🧩 多策略综合", report)
+        self.assertIn("成长质量", report)
+        self.assertIn("预期重估", report)
 
 
 if __name__ == "__main__":

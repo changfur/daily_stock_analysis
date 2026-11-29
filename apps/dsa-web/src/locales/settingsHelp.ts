@@ -986,6 +986,17 @@ const settingsHelpZhCN: SettingsHelpMap = {
     impact: ['影响 Agent 分析时使用的策略选择和最终信号综合。'],
     notes: ['自定义策略需放在 AGENT_SKILL_DIR 指定的目录中。'],
   },
+  'settings.agent.ANALYSIS_STRATEGIES': {
+    title: '单轮多策略列表',
+    summary: '在单轮标准分析中同时评估的策略技能列表（不切换至多轮 Agent 模式）。',
+    usage: '使用英文逗号分隔策略名（如 growth_quality,expectation_repricing,bull_trend）；留空则沿用默认单策略模板。',
+    valueNotes: [
+      '与 AGENT_SKILLS 不同，设置本项不会触发多轮工具调用，仍保持每股仅 1 次 LLM 请求。',
+      '启用 2 个及以上策略时，报告会自动输出「多策略综合」共识与分歧区块。',
+    ],
+    impact: ['影响标准分析的策略视角与 dashboard.strategy_synthesis 输出。'],
+    notes: ['可用策略名来自 strategies/ 目录下的 YAML 定义。'],
+  },
   'settings.agent.AGENT_SKILL_DIR': {
     title: '策略目录',
     summary: '存放 Agent 策略定义文件的目录。',
@@ -2284,6 +2295,17 @@ const settingsHelpEnUS: SettingsHelpMap = {
     ],
     impact: ['Affects strategy selection and final signal aggregation in Agent analysis.'],
     notes: ['Custom strategies must be placed in the AGENT_SKILL_DIR directory.'],
+  },
+  'settings.agent.ANALYSIS_STRATEGIES': {
+    title: 'Single-Pass Analysis Strategies',
+    summary: 'List of strategy skills evaluated together in a single-pass LLM analysis call (without switching to multi-turn Agent mode).',
+    usage: 'Use comma-separated strategy names (e.g. growth_quality,expectation_repricing,bull_trend). Leave empty to keep the default single-pass prompt.',
+    valueNotes: [
+      'Unlike AGENT_SKILLS, this setting keeps exactly one LLM request per stock without multi-turn tool calls.',
+      'When 2 or more strategies are configured, reports emit a structured dashboard.strategy_synthesis consensus and conflict section.',
+    ],
+    impact: ['Affects standard single-pass analysis perspectives and multi-strategy synthesis output.'],
+    notes: ['Available strategy IDs come from YAML definitions under strategies/.'],
   },
   'settings.agent.AGENT_SKILL_DIR': {
     title: 'Strategy Directory',

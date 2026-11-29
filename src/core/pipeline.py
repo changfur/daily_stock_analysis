@@ -930,6 +930,7 @@ class StockAnalysisPipeline:
             # Step 3: 趋势分析（基于交易理念）— 在 Agent 分支之前执行，供两条路径共用
             trend_result: Optional[TrendAnalysisResult] = None
             relative_strength: Optional[Dict[str, Any]] = None
+            weekly_trend: Optional[Dict[str, Any]] = None
             try:
                 from src.services.history_loader import get_frozen_target_date
                 _mkt = get_market_for_stock(normalize_stock_code(code))
@@ -962,6 +963,22 @@ class StockAnalysisPipeline:
                             relative_strength = rs_fetcher.get_relative_strength(_mkt, closes)
                         except Exception as rs_exc:
                             logger.debug("[rel-strength] %s(%s) failed: %s", log_stock_name, code, rs_exc)
+                        try:
+                            wt_fetcher = getattr(self.fetcher_manager, "_weekly_trend_fetcher", None)
+                            if wt_fetcher is None:
+                                from data_provider.weekly_trend import WeeklyTrendFetcher
+
+                                wt_fetcher = WeeklyTrendFetcher()
+                                self.fetcher_manager._weekly_trend_fetcher = wt_fetcher
+                            daily_status = getattr(getattr(trend_result, "trend_status", None), "value", None)
+                            weekly_trend = wt_fetcher.get_weekly_trend(
+                                code,
+                                _mkt,
+                                df,
+                                daily_trend_status=daily_status,
+                            )
+                        except Exception as wt_exc:
+                            logger.debug("[weekly-trend] %s(%s) failed: %s", log_stock_name, code, wt_exc)
             except Exception as e:
                 logger.warning(f"{log_stock_name}({code}) trend analysis failed: {e}", exc_info=True)
 
@@ -1110,6 +1127,7 @@ class StockAnalysisPipeline:
                 tw_monthly_revenue=tw_monthly_revenue,
                 adr_premium=adr_premium,
                 relative_strength=relative_strength,
+                weekly_trend=weekly_trend,
             )
             enhanced_context["market_phase_context"] = market_phase_context_dict
             self._attach_daily_market_context(
@@ -1379,6 +1397,7 @@ class StockAnalysisPipeline:
         tw_monthly_revenue: Optional[Dict[str, Any]] = None,
         adr_premium: Optional[Dict[str, Any]] = None,
         relative_strength: Optional[Dict[str, Any]] = None,
+        weekly_trend: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         增强分析上下文
@@ -1418,6 +1437,8 @@ class StockAnalysisPipeline:
             enhanced["adr_premium"] = dict(adr_premium)
         if isinstance(relative_strength, dict) and relative_strength:
             enhanced["relative_strength"] = dict(relative_strength)
+        if isinstance(weekly_trend, dict) and weekly_trend:
+            enhanced["weekly_trend"] = dict(weekly_trend)
 
         # 将运行时搜索窗口透传给 analyzer，避免与全局配置重新读取产生窗口不一致
         enhanced['news_window_days'] = getattr(self.search_service, "news_window_days", 3)

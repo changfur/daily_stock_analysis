@@ -3109,14 +3109,23 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         if resolved_state is None:
             from src.agent.factory import resolve_skill_prompt_state
 
+            runtime_cfg = self._get_runtime_config()
+            requested_skills = getattr(self, "_requested_skills", None)
+            if not requested_skills:
+                raw_single_pass = getattr(runtime_cfg, "analysis_strategies", None)
+                if isinstance(raw_single_pass, (list, tuple)):
+                    cleaned = [str(s).strip() for s in raw_single_pass if isinstance(s, str) and s.strip()]
+                    if cleaned:
+                        requested_skills = cleaned
             prompt_state = resolve_skill_prompt_state(
-                self._get_runtime_config(),
-                skills=getattr(self, "_requested_skills", None),
+                runtime_cfg,
+                skills=requested_skills,
             )
             resolved_state = {
                 "skill_instructions": prompt_state.skill_instructions,
                 "default_skill_policy": prompt_state.default_skill_policy,
                 "use_legacy_default_prompt": bool(getattr(prompt_state, "use_legacy_default_prompt", False)),
+                "active_skill_ids": list(getattr(prompt_state, "skills_to_activate", []) or []),
             }
             self._resolved_prompt_state = resolved_state
 
@@ -3136,6 +3145,8 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         market_role = get_market_role(stock_code, lang)
         market_guidelines = get_market_guidelines(stock_code, lang)
         skill_instructions, default_skill_policy, use_legacy_default_prompt = self._get_skill_prompt_sections()
+        resolved_state = getattr(self, "_resolved_prompt_state", None) or {}
+        active_skill_ids = list(resolved_state.get("active_skill_ids") or [])
         # Korean reuses the English scaffolding (same as market review / context pack);
         # the Korean output directive is appended below.
         use_english_template = lang in ("en", "ko")
@@ -3153,6 +3164,50 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             if skill_instructions:
                 skills_header = "## Active Trading Skills" if use_english_template else "## 激活的交易技能"
                 skills_section = f"{skills_header}\n\n{skill_instructions}\n"
+            if len(active_skill_ids) >= 2:
+                ids_csv = ", ".join(active_skill_ids)
+                if use_english_template:
+                    skills_section += (
+                        "\n### Multi-Strategy Synthesis Output Requirement (Single-Pass)\n"
+                        f"Evaluate each active strategy independently ({ids_csv}). "
+                        "Do not let short-term technical weakness erase strong medium/long-term fundamental growth or valuation repricing; "
+                        "surface both consensus and conflicts explicitly.\n"
+                        "Include a `strategy_synthesis` object inside `dashboard` using this exact schema:\n"
+                        "```json\n"
+                        "\"strategy_synthesis\": {\n"
+                        "  \"final_signal\": \"buy|hold|sell\",\n"
+                        "  \"consensus_level\": \"strong|moderate|weak|conflicting\",\n"
+                        "  \"conflict_severity\": \"none|low|medium|high\",\n"
+                        "  \"conflict_count\": 0,\n"
+                        "  \"confidence\": 0.72,\n"
+                        "  \"supporting_skills\": [{\"skill_id\": \"growth_quality\", \"signal\": \"buy\", \"confidence\": 0.8}],\n"
+                        "  \"opposing_skills\": [{\"skill_id\": \"bull_trend\", \"signal\": \"hold\", \"confidence\": 0.65}],\n"
+                        "  \"conflicts\": [{\"conflict_type\": \"fundamental_vs_technical\", \"severity\": \"medium\", \"participants\": [\"growth_quality\", \"bull_trend\"]}]\n"
+                        "}\n"
+                        "```\n"
+                        "Every active skill_id must appear in either `supporting_skills` or `opposing_skills`.\n"
+                    )
+                else:
+                    skills_section += (
+                        "\n### 多策略综合输出要求（单轮评估）\n"
+                        f"请分别从以上每个激活策略的独立视角评估（{ids_csv}），面向中长线与择时双重视角："
+                        "当基本面成长质量/预期重估与短线技术趋势存在分歧时，不要因单一短线弱势直接抹杀中长线价值，"
+                        "而应如实呈现在各策略分歧中，并据此区分「右侧追势」与「中长线分批观察」节奏。\n"
+                        "请在最终 JSON 的 `dashboard` 对象内补充 `strategy_synthesis` 字段（严格使用下方英文枚举键名，以便系统渲染与后续按策略回测统计）：\n"
+                        "```json\n"
+                        "\"strategy_synthesis\": {\n"
+                        "  \"final_signal\": \"buy|hold|sell\",\n"
+                        "  \"consensus_level\": \"strong|moderate|weak|conflicting\",\n"
+                        "  \"conflict_severity\": \"none|low|medium|high\",\n"
+                        "  \"conflict_count\": 0,\n"
+                        "  \"confidence\": 0.72,\n"
+                        "  \"supporting_skills\": [{\"skill_id\": \"growth_quality\", \"signal\": \"buy\", \"confidence\": 0.8}],\n"
+                        "  \"opposing_skills\": [{\"skill_id\": \"bull_trend\", \"signal\": \"hold\", \"confidence\": 0.65}],\n"
+                        "  \"conflicts\": [{\"conflict_type\": \"fundamental_vs_technical\", \"severity\": \"medium\", \"participants\": [\"growth_quality\", \"bull_trend\"]}]\n"
+                        "}\n"
+                        "```\n"
+                        "要求：每个激活的 `skill_id` 都必须出现在 `supporting_skills` 或 `opposing_skills` 之一中。\n"
+                    )
             if use_english_template and default_skill_policy == CORE_TRADING_SKILL_POLICY_ZH:
                 default_skill_policy = CORE_TRADING_SKILL_POLICY_EN
             default_skill_policy_section = ""
@@ -6176,6 +6231,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             else None
         )
         rs_data = context.get("relative_strength") if isinstance(context, dict) else None
+        wt_data = context.get("weekly_trend") if isinstance(context, dict) else None
         has_lt_position = isinstance(lt_position, dict) and any(
             lt_position.get(k) is not None
             for k in ("week52_high", "week52_low", "ma50", "ma200", "beta")
@@ -6183,7 +6239,8 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         has_rs = isinstance(rs_data, dict) and (
             rs_data.get("rs_alpha_5d") is not None or rs_data.get("rs_alpha_20d") is not None
         )
-        if has_lt_position or has_rs:
+        has_weekly_trend = isinstance(wt_data, dict) and bool(wt_data.get("weekly_trend"))
+        if has_lt_position or has_rs or has_weekly_trend:
             lt_rows: List[str] = []
             if has_lt_position:
                 w52_high = _safe_float(lt_position.get("week52_high"), default=math.nan)
@@ -6335,25 +6392,120 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                             f"| 近20日相对强弱 vs {bench_disp} | 个股 {float(s20):+.2f}% vs 基准 {float(b20):+.2f}% → 超额 {float(a20):+.2f}% | {regime_text} |"
                         )
 
+            if has_weekly_trend:
+                wt_key = str(wt_data.get("weekly_trend") or "consolidation")
+                wt_en_map = {
+                    "bull": "Weekly Bullish",
+                    "weak_bull": "Weekly Mild Bullish",
+                    "consolidation": "Weekly Consolidation",
+                    "weak_bear": "Weekly Mild Bearish",
+                    "bear": "Weekly Bearish",
+                }
+                wt_zh_map = {
+                    "bull": "周线多头排列",
+                    "weak_bull": "周线偏多整理",
+                    "consolidation": "周线箱体震荡",
+                    "weak_bear": "周线偏空承压",
+                    "bear": "周线空头排列",
+                }
+                wt_label = wt_en_map.get(wt_key, "Weekly Consolidation") if english else wt_zh_map.get(wt_key, "周线震荡")
+                w_ma5 = _safe_float(wt_data.get("w_ma5"), default=math.nan)
+                w_ma10 = _safe_float(wt_data.get("w_ma10"), default=math.nan)
+                w_ma20 = _safe_float(wt_data.get("w_ma20"), default=math.nan)
+                bias_w20 = _safe_float(wt_data.get("bias_w_ma20_pct"), default=math.nan)
+                w_parts: List[str] = []
+                if math.isfinite(w_ma5):
+                    w_parts.append(f"W-MA5 {w_ma5:,.2f}")
+                if math.isfinite(w_ma10):
+                    w_parts.append(f"W-MA10 {w_ma10:,.2f}")
+                if math.isfinite(w_ma20):
+                    w20_txt = f"W-MA20 {w_ma20:,.2f}"
+                    if math.isfinite(bias_w20):
+                        w20_txt += f" ({bias_w20:+.2f}%)"
+                    w_parts.append(w20_txt)
+                if english:
+                    lt_rows.append(f"| Weekly Structure | {' / '.join(w_parts) or wt_label} | {wt_label} |")
+                else:
+                    lt_rows.append(f"| 周线均线结构 | {' / '.join(w_parts) or wt_label} | {wt_label} |")
+
+                w_dif = _safe_float(wt_data.get("w_macd_dif"), default=math.nan)
+                w_dea = _safe_float(wt_data.get("w_macd_dea"), default=math.nan)
+                w_bar = _safe_float(wt_data.get("w_macd_bar"), default=math.nan)
+                w_macd_state = str(wt_data.get("w_macd_state") or "")
+                w_rsi_14 = _safe_float(wt_data.get("w_rsi_14"), default=math.nan)
+                w_macd_en_map = {
+                    "above_zero_bull": "Above zero, bullish momentum",
+                    "above_zero_fading": "Above zero, momentum fading",
+                    "below_zero_rebound": "Below zero, rebounding",
+                    "below_zero_bear": "Below zero, bearish momentum",
+                    "crossing_zero_up": "Crossing above zero",
+                    "crossing_zero_down": "Crossing below zero",
+                }
+                w_macd_zh_map = {
+                    "above_zero_bull": "零轴上多头延续",
+                    "above_zero_fading": "零轴上高位动能减弱",
+                    "below_zero_rebound": "零轴下红柱修复",
+                    "below_zero_bear": "零轴下空头动能",
+                    "crossing_zero_up": "上穿零轴转强",
+                    "crossing_zero_down": "下穿零轴转弱",
+                }
+                if math.isfinite(w_dif) and math.isfinite(w_dea) and math.isfinite(w_bar):
+                    w_rsi_suffix = f" | W-RSI(14) {w_rsi_14:.1f}" if math.isfinite(w_rsi_14) else ""
+                    if english:
+                        lt_rows.append(
+                            f"| Weekly MACD / RSI | DIF {w_dif:.2f} / DEA {w_dea:.2f} / Hist {w_bar:+.2f}{w_rsi_suffix} | {w_macd_en_map.get(w_macd_state, '')} |"
+                        )
+                    else:
+                        lt_rows.append(
+                            f"| 周线 MACD / RSI | DIF {w_dif:.2f} / DEA {w_dea:.2f} / 柱 {w_bar:+.2f}{w_rsi_suffix} | {w_macd_zh_map.get(w_macd_state, '')} |"
+                        )
+                elif math.isfinite(w_rsi_14):
+                    if english:
+                        lt_rows.append(f"| Weekly RSI(14) | {w_rsi_14:.1f} | |")
+                    else:
+                        lt_rows.append(f"| 周线 RSI(14) | {w_rsi_14:.1f} | |")
+
+                res_key = str(wt_data.get("resonance") or "neutral_consolidation")
+                res_en_map = {
+                    "bull_resonance": ("Weekly Bull + Daily Bull", "Multi-timeframe bullish resonance; trend intact, avoid chasing extended bias"),
+                    "bull_pullback_opportunity": ("Weekly Bull + Daily Pullback", "With-trend pullback; prime medium/long-term staggered accumulation watch zone"),
+                    "bear_rebound_trap": ("Weekly Bear + Daily Bounce", "Counter-trend bounce; beware dead-cat bounce, trim or keep tight stop"),
+                    "bear_resonance": ("Weekly Bear + Daily Bear", "Multi-timeframe bearish resonance; right-side trend not yet stabilized"),
+                    "neutral_consolidation": ("Weekly/Daily Consolidation", "Range-bound structure; await directional confirmation"),
+                }
+                res_zh_map = {
+                    "bull_resonance": ("周线多头 + 日线多头", "周日多头共振：中长期主升趋势延续，严控乖离不追高"),
+                    "bull_pullback_opportunity": ("周线多头 + 日线回调/整理", "顺大势逆小势：中长线优质回调分批观察区"),
+                    "bear_rebound_trap": ("周线空头 + 日线反弹", "逆大势反弹：防范死猫跳/诱多，宜控仓减码或严设止损"),
+                    "bear_resonance": ("周线空头 + 日线空头", "周日空头共振：右侧尚未止跌，耐心等待筑底或估值极端区"),
+                    "neutral_consolidation": ("周日震荡整理", "区间箱体结构，等待方向突破确认"),
+                }
+                if english:
+                    res_val, res_note = res_en_map.get(res_key, res_en_map["neutral_consolidation"])
+                    lt_rows.append(f"| **Daily/Weekly Resonance** | **{res_val}** | {res_note} |")
+                else:
+                    res_val, res_note = res_zh_map.get(res_key, res_zh_map["neutral_consolidation"])
+                    lt_rows.append(f"| **周日多周期共振** | **{res_val}** | {res_note} |")
+
             if lt_rows:
                 lt_table = "\n".join(lt_rows)
                 if english:
                     prompt += f"""
-### Long-Term Positioning & Relative Strength
+### Long-Term Positioning, Weekly Resonance & Relative Strength
 | Indicator | Value | Context |
 |------|------|------|
 {lt_table}
 
-> Context note: Combine 52-week range position, 200DMA stance, and relative strength (RS Alpha) to judge whether the move reflects leadership, extended chasing, lagging weakness, or oversold recovery, and size stop-loss buffers using ATR(14) above.
+> Context note: Combine 52-week range position, 200DMA stance, weekly/daily multi-timeframe resonance, and relative strength (RS Alpha) to distinguish with-trend pullbacks from counter-trend bounces, and size stop-loss buffers using ATR(14) above.
 """
                 else:
                     prompt += f"""
-### 中长线位阶与相对大盘强弱
+### 中长线位阶、周线共振与相对大盘强弱
 | 指标 | 数值 | 参考解读 |
 |------|------|------|
 {lt_table}
 
-> 综合参考：请结合 52 周位阶、年线（MA200）位置与相对大盘强弱（RS Alpha）评估当前属于“强势领涨 / 高位追高 / 弱势补跌 / 超跌修复”，并参考上方 ATR(14) 设定合理的动态止损幅度（避免止损过窄被正常日内波动洗出）。
+> 综合参考：请结合 52 周位阶、年线（MA200）、周日多周期共振与相对大盘强弱（RS Alpha），明确区分“周线多头回档（中长线分批机会）”与“周线空头反弹（防诱多）”，并参考上方 ATR(14) 设定合理的动态止损幅度（避免止损过窄被正常波动洗出）。
 """
 
         # 添加昨日对比数据
