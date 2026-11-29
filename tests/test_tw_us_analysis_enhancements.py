@@ -1269,6 +1269,51 @@ class TestAnalyticalQualityUpgrades(unittest.TestCase):
         self.assertIn("60（本次 52，-8）", report)
         self.assertNotIn("### 💵 股东回报", report)
 
+    def test_us_market_review_includes_policy_queries_and_round_robin_dedup(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        from src.core.market_profile import US_PROFILE
+        from src.market_analyzer import MarketAnalyzer
+
+        self.assertTrue(any("(Trump OR Fed)" in q for q in US_PROFILE.news_queries))
+        self.assertTrue(any("(川普 OR 聯準會)" in q for q in US_PROFILE.news_queries))
+        self.assertFalse(any("tariff" in q.lower() or "馬斯克" in q for q in US_PROFILE.news_queries))
+
+        fake_search = MagicMock()
+        fake_search.search_stock_news.side_effect = [
+            SimpleNamespace(results=[
+                {"title": "S&P 500 rallies", "url": "https://ex.com/1"},
+                {"title": "Dup story", "url": "https://ex.com/dup"},
+                {"title": "Nasdaq gains", "url": "https://ex.com/2"},
+            ]),
+            SimpleNamespace(results=[
+                {"title": "Trump tariff warning hits futures", "url": "https://ex.com/trump"},
+                {"title": "Dup story", "url": "https://ex.com/dup"},
+            ]),
+            SimpleNamespace(results=[
+                {"title": "川普關稅最新表態", "url": "https://ex.com/tw-trump"},
+            ]),
+            SimpleNamespace(results=[
+                {"title": "美股盘后总结", "url": "https://ex.com/cn-us"},
+            ]),
+        ]
+        ma = object.__new__(MarketAnalyzer)
+        ma.search_service = fake_search
+        ma.region = "us"
+        ma.profile = US_PROFILE
+        ma.config = SimpleNamespace(report_language="zh")
+
+        news = ma.search_market_news()
+        titles = [n["title"] for n in news]
+        # Every query's top item lands in the first 4 slots (well inside news[:6]) and dup is removed
+        self.assertEqual(titles[:4], [
+            "S&P 500 rallies",
+            "Trump tariff warning hits futures",
+            "川普關稅最新表態",
+            "美股盘后总结",
+        ])
+        self.assertEqual(titles.count("Dup story"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

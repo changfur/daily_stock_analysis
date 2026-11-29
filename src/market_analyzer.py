@@ -904,6 +904,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             
             # 根据 region 设置搜索上下文名称，避免美股搜索被解读为 A 股语境
             market_name = market_names.get(self.region, "大盘")
+            per_query_buckets: List[List[Any]] = []
             for query in search_queries:
                 response = self.search_service.search_stock_news(
                     stock_code="market",
@@ -912,12 +913,30 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                     focus_keywords=query.split()
                 )
                 if response and response.results:
-                    all_news.extend(response.results)
+                    per_query_buckets.append(list(response.results))
                     logger.info(
                         "[Market] %s action=search_market_news status=query_success count=%d",
                         self._log_context(),
                         len(response.results),
                     )
+
+            # Round-robin interleave with URL/title dedup so every query dimension
+            # (index moves, macro/Fed/Trump remarks, local summary) lands inside news[:6].
+            seen_keys = set()
+            max_bucket_len = max((len(b) for b in per_query_buckets), default=0)
+            for idx in range(max_bucket_len):
+                for bucket in per_query_buckets:
+                    if idx >= len(bucket):
+                        continue
+                    item = bucket[idx]
+                    url_key = self._get_news_field(item, "url").lower()
+                    title_key = self._get_news_field(item, "title").lower()
+                    dedup_key = url_key or title_key
+                    if dedup_key and dedup_key in seen_keys:
+                        continue
+                    if dedup_key:
+                        seen_keys.add(dedup_key)
+                    all_news.append(item)
             
             logger.info(
                 "[Market] %s action=search_market_news status=success count=%d",

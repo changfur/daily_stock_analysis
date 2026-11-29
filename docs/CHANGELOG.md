@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [改进] 美股大盘复盘新闻检索（`US_PROFILE` / `MarketAnalyzer.search_market_news`）优化为中性宏观与市场催化组合（`US stock market`、`Wall Street stock market`、`(Trump OR Fed) stock market`、`(川普 OR 聯準會) 美股`），并改为跨查询轮询交错合并与 URL/标题去重，避免单一议题偏置并确保各类宏观催化都能稳定进入 `news[:6]` 复盘窗口。
 - [修复] 完善刚上市次新股（历史日线 `< 20` 根，如 `ANT`）技术分析降级路径：`StockTrendAnalyzer` 改为计算已有短期均线/乖离率并给予中性 `50/100` 起评（不再误报 `0/100`）；分析 Prompt 在历史不足 45 日或 `MA50==MA200` 时自动隐藏假季线/年线并附带次新股评估指引。
 - [改进] 默认 Markdown 仪表盘与单股报告（`src/notification.py`）接入 `REPORT_HISTORY_COMPARE_N` 历史信号对比渲染，自动展示近 N 次评分（含较上次增减差值）、操作建议与趋势变化。
 - [改进] 报告「股东回报」小节（`NotificationService._append_shareholder_return`）在近 12 月配息金额、分红次数、股息率均为 0 且无除息日时自动隐藏（减少不配息美股成长股的空表噪音）。
