@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [修复] 完善刚上市次新股（历史日线 `< 20` 根，如 `ANT`）技术分析降级路径：`StockTrendAnalyzer` 改为计算已有短期均线/乖离率并给予中性 `50/100` 起评（不再误报 `0/100`）；分析 Prompt 在历史不足 45 日或 `MA50==MA200` 时自动隐藏假季线/年线并附带次新股评估指引。
+- [改进] 默认 Markdown 仪表盘与单股报告（`src/notification.py`）接入 `REPORT_HISTORY_COMPARE_N` 历史信号对比渲染，自动展示近 N 次评分（含较上次增减差值）、操作建议与趋势变化。
+- [改进] 报告「股东回报」小节（`NotificationService._append_shareholder_return`）在近 12 月配息金额、分红次数、股息率均为 0 且无除息日时自动隐藏（减少不配息美股成长股的空表噪音）。
 - [改进] 狙击点位校验升级为「倒挂时触发单次轻量自修」（`GeminiAnalyzer.repair_inverted_sniper_points`）：仅在检测到 `止损位 >= 买入点` 等逻辑倒挂时发起最多 1 次精简复核请求并同步修正冲突的止损/风控文案，经二次校验无倒挂后才覆写并消除警示，正常标的零额外 API 消耗，失败则 fail-open 保留原警示。
 - [修复] 细化 `StockTrendAnalyzer._analyze_macd` 在零轴上下方的柱体方向描述：区分零轴下红柱修复（`DIF > DEA`）与持续走弱、以及零轴上绿柱转弱（`DIF < DEA`）与多头延续，避免红柱反弹标的被误标为「持续下跌」。
 - [新功能] 分析引擎接入四大技术与位阶维度：打通 `StockTrendAnalyzer` 已计算的 MACD(12,26,9) 与 RSI(6/12/24) 透传至 LLM Prompt；新增 Wilder `ATR(14)` 波动率与 `1.5×ATR` 动态止损缓冲参考；复用 `yfinance.info` 零额外请求提取 52 周高低区间位阶、MA50/MA200 乖离与 Beta（个股与 ETF 均适用）；新增个股相对所属市场大盘基准（`^TWII` / `^GSPC` / `^HSI` / `^N225` / `^KS11`，每市场进程内单次缓存）的近 5 日 / 20 日超额收益（RS Alpha）。

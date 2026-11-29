@@ -6154,6 +6154,21 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 {chr(10).join('- ' + note for note in consistency_notes)}
 """
 
+        # 次新股/短历史提示（如刚上市不足20个交易日的新股，避免因中长周期指标缺失被误判为极弱）
+        _ta_raw = context.get("trend_analysis") if isinstance(context, dict) else None
+        _history_bars_count = int(_safe_float(_ta_raw.get("history_bars_count"), 0)) if isinstance(_ta_raw, dict) else 0
+        _is_recent_ipo = 0 < _history_bars_count < 20
+        _suppress_long_ma = 0 < _history_bars_count < 45
+        if _is_recent_ipo:
+            if english:
+                prompt += f"""
+> Recent IPO note: Only {_history_bars_count} trading days of daily history are available; MA20/MA50/MA200, MACD, RSI, and ATR are not yet formed (neutral 50/100 baseline). Weight fundamental growth, analyst consensus targets, post-IPO range, and volume support instead of penalizing missing long-horizon indicators.
+"""
+            else:
+                prompt += f"""
+> 次新股提示：该标的仅上市 {_history_bars_count} 个交易日，MA20/MA50/MA200、MACD、RSI 与 ATR 等中长周期技术指标尚未形成，系统已按中性 50 分起评；请侧重基本面成长、分析师共识目标价、上市以来高低区间与量价承接进行综合评估，勿因技术指标缺失而机械给低分。
+"""
+
         # 添加中长线位阶（52周高低、MA50/MA200、Beta）与相对大盘强弱（RS Alpha）— 个股与 ETF 均适用
         lt_position = (
             earnings_data.get("long_term_position")
@@ -6187,27 +6202,38 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                                 else ("lower range" if pos_52w <= 25 else "mid range")
                             )
                             range_parts.append(f"{pos_52w:.1f}% of 52w range ({zone})")
+                        range_label = "Post-IPO Range" if _is_recent_ipo else "52-Week Range"
                         lt_rows.append(
-                            f"| 52-Week Range | {w52_low:,.2f} - {w52_high:,.2f} | {'; '.join(range_parts)} |"
+                            f"| {range_label} | {w52_low:,.2f} - {w52_high:,.2f} | {'; '.join(range_parts)} |"
                         )
                     else:
                         range_parts = []
                         if math.isfinite(dd_52w):
-                            range_parts.append(f"距52周高点 {dd_52w:+.2f}%")
+                            range_parts.append(f"距区间高点 {dd_52w:+.2f}%" if _is_recent_ipo else f"距52周高点 {dd_52w:+.2f}%")
                         if math.isfinite(pos_52w):
                             zone = (
                                 "高位区"
                                 if pos_52w >= 85
                                 else ("低位区" if pos_52w <= 25 else "中位区")
                             )
-                            range_parts.append(f"位于52周区间 {pos_52w:.1f}%（{zone}）")
+                            range_parts.append(
+                                f"位于上市区间 {pos_52w:.1f}%（{zone}）" if _is_recent_ipo else f"位于52周区间 {pos_52w:.1f}%（{zone}）"
+                            )
+                        range_label = "上市以来高低区间" if _is_recent_ipo else "52周高低区间"
                         lt_rows.append(
-                            f"| 52周高低区间 | {w52_low:,.2f} ~ {w52_high:,.2f} | {'，'.join(range_parts)} |"
+                            f"| {range_label} | {w52_low:,.2f} ~ {w52_high:,.2f} | {'，'.join(range_parts)} |"
                         )
 
                 ma50_val = _safe_float(lt_position.get("ma50"), default=math.nan)
                 bias_ma50 = _safe_float(lt_position.get("bias_ma50_pct"), default=math.nan)
-                if math.isfinite(ma50_val):
+                ma200_val = _safe_float(lt_position.get("ma200"), default=math.nan)
+                bias_ma200 = _safe_float(lt_position.get("bias_ma200_pct"), default=math.nan)
+                _fake_identical_ma = (
+                    math.isfinite(ma50_val)
+                    and math.isfinite(ma200_val)
+                    and abs(ma50_val - ma200_val) < 1e-4
+                )
+                if math.isfinite(ma50_val) and not _suppress_long_ma and not _fake_identical_ma:
                     if english:
                         b50_text = f" (bias {bias_ma50:+.2f}%)" if math.isfinite(bias_ma50) else ""
                         b50_note = (
@@ -6221,9 +6247,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                         ) if math.isfinite(bias_ma50) else ""
                         lt_rows.append(f"| 50日均线 (MA50) | {ma50_val:,.2f}{b50_text} | {b50_note} |")
 
-                ma200_val = _safe_float(lt_position.get("ma200"), default=math.nan)
-                bias_ma200 = _safe_float(lt_position.get("bias_ma200_pct"), default=math.nan)
-                if math.isfinite(ma200_val):
+                if math.isfinite(ma200_val) and not _suppress_long_ma and not _fake_identical_ma:
                     if english:
                         b200_text = f" (bias {bias_ma200:+.2f}%)" if math.isfinite(bias_ma200) else ""
                         b200_note = (

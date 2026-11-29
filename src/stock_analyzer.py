@@ -132,6 +132,9 @@ class TrendAnalysisResult:
     atr_14: float = 0.0             # ATR(14) 绝对波幅
     atr_pct: float = 0.0            # ATR(14) / current_price * 100 (%)
 
+    # 实际参与分析的历史日线根数（用于识别刚上市次新股）
+    history_bars_count: int = 0
+
     # 买入信号
     buy_signal: BuySignal = BuySignal.WAIT
     signal_score: int = 0            # 综合评分 0-100
@@ -173,6 +176,7 @@ class TrendAnalysisResult:
             'rsi_signal': self.rsi_signal,
             'atr_14': self.atr_14,
             'atr_pct': self.atr_pct,
+            'history_bars_count': self.history_bars_count,
         }
 
 
@@ -222,15 +226,51 @@ class StockTrendAnalyzer:
             TrendAnalysisResult 分析结果
         """
         result = TrendAnalysisResult(code=code)
-        
-        if df is None or df.empty or len(df) < 20:
+
+        if df is None or df.empty:
             logger.warning(f"{code} insufficient data for trend analysis")
             result.risk_factors.append("数据不足，无法完成分析")
             return result
-        
+
         # 确保数据按日期排序
-        df = df.sort_values('date').reset_index(drop=True)
-        
+        if 'date' in df.columns:
+            df = df.sort_values('date').reset_index(drop=True)
+        else:
+            df = df.reset_index(drop=True)
+
+        result.history_bars_count = len(df)
+
+        if len(df) < 20:
+            logger.info(
+                f"{code} limited history ({len(df)} bars < 20); applying recent-IPO neutral baseline"
+            )
+            closes = pd.to_numeric(df['close'], errors='coerce').dropna() if 'close' in df.columns else pd.Series(dtype=float)
+            if not closes.empty:
+                result.current_price = float(closes.iloc[-1])
+                if len(closes) >= 5:
+                    result.ma5 = round(float(closes.tail(5).mean()), 4)
+                    if result.ma5 > 0:
+                        result.bias_ma5 = round((result.current_price - result.ma5) / result.ma5 * 100.0, 2)
+                if len(closes) >= 10:
+                    result.ma10 = round(float(closes.tail(10).mean()), 4)
+                    if result.ma10 > 0:
+                        result.bias_ma10 = round((result.current_price - result.ma10) / result.ma10 * 100.0, 2)
+            if 'volume' in df.columns and len(df) >= 2:
+                vols = pd.to_numeric(df['volume'], errors='coerce').dropna()
+                if len(vols) >= 2:
+                    avg_prev = float(vols.iloc[:-1].tail(5).mean())
+                    if avg_prev > 0:
+                        result.volume_ratio_5d = round(float(vols.iloc[-1]) / avg_prev, 2)
+            result.trend_status = TrendStatus.CONSOLIDATION
+            result.buy_signal = BuySignal.WAIT
+            result.trend_strength = 50.0
+            result.signal_score = 50
+            result.ma_alignment = f"上市交易日较少（仅{len(df)}日），中长均线尚未形成"
+            result.risk_factors.append(
+                f"历史日线仅{len(df)}个交易日，MA20/MACD/RSI/ATR等中长周期指标尚未形成（按中性50分基准评估）"
+            )
+            return result
+
         # 计算均线
         df = self._calculate_mas(df)
 

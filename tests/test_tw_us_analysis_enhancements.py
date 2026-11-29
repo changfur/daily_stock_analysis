@@ -1144,6 +1144,131 @@ class TestAnalyticalQualityUpgrades(unittest.TestCase):
         self.assertEqual(valid_warnings, [])
         self.assertEqual(analyzer.generate_text.call_count, 0)
 
+    def test_recent_ipo_short_history_neutral_baseline_and_fake_ma_suppression(self):
+        import re
+        import pandas as pd
+        from src.analyzer import GeminiAnalyzer
+        from src.stock_analyzer import StockTrendAnalyzer
+
+        # 6 trading days (mirrors newly listed ANT / Anthropic)
+        df = pd.DataFrame(
+            [
+                {"date": f"2026-11-{19 + i:02d}", "open": 90.0, "high": 95.0, "low": 88.0, "close": 88.0 + i, "volume": 10_000_000}
+                for i in range(6)
+            ]
+        )
+        tr = StockTrendAnalyzer().analyze(df, "ANT")
+        self.assertEqual(tr.history_bars_count, 6)
+        self.assertEqual(tr.signal_score, 50)
+        self.assertGreater(tr.ma5, 0.0)
+        self.assertEqual(tr.current_price, 93.0)
+
+        analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
+        ctx = {
+            "code": "ANT",
+            "stock_name": "Anthropic, PBC",
+            "date": "2026-11-27",
+            "today": {"open": 92.0, "high": 95.0, "low": 91.0, "close": 93.0, "volume": 10_000_000},
+            "trend_analysis": {
+                "trend_status": "Consolidation",
+                "ma_alignment": "Limited history",
+                "trend_strength": 50,
+                "bias_ma5": tr.bias_ma5,
+                "bias_ma10": 0.0,
+                "volume_status": "Normal",
+                "volume_trend": "",
+                "buy_signal": "Wait",
+                "signal_score": 50,
+                "signal_reasons": [],
+                "risk_factors": [],
+                "history_bars_count": 6,
+            },
+            "fundamental_context": {
+                "earnings": {
+                    "data": {
+                        "long_term_position": {
+                            "week52_high": 115.1,
+                            "week52_low": 73.85,
+                            "drawdown_from_52w_high_pct": -19.2,
+                            "position_in_52w_range_pct": 46.4,
+                            "ma50": 88.38,
+                            "bias_ma50_pct": 5.23,
+                            "ma200": 88.38,
+                            "bias_ma200_pct": 5.23,
+                        }
+                    }
+                }
+            },
+        }
+        zh_prompt = analyzer._format_prompt(ctx, "Anthropic, PBC", report_language="zh")
+        self.assertIn("次新股提示", zh_prompt)
+        self.assertIn("上市以来高低区间", zh_prompt)
+        self.assertNotIn("200日年线 (MA200)", zh_prompt)
+        self.assertNotIn("50日均线 (MA50)", zh_prompt)
+
+        en_prompt = analyzer._format_prompt(ctx, "Anthropic, PBC", report_language="en")
+        self.assertIn("Recent IPO note", en_prompt)
+        self.assertIn("Post-IPO Range", en_prompt)
+        self.assertNotIn("200-Day MA (MA200)", en_prompt)
+        self.assertEqual(re.findall(r"[\u4e00-\u9fff]", en_prompt), [])
+
+    def test_dashboard_report_renders_history_comparison_and_hides_zero_dividend_table(self):
+        from unittest.mock import patch
+        from src.analyzer import AnalysisResult
+        from src.notification import NotificationService
+
+        svc = object.__new__(NotificationService)
+        svc._report_summary_only = False
+        svc._history_compare_cache = {}
+        svc._config = None
+        svc._report_show_llm_model = False
+
+        res = AnalysisResult(
+            code="2454.TW",
+            name="聯發科",
+            sentiment_score=52,
+            trend_prediction="震荡",
+            operation_advice="观望",
+            decision_type="hold",
+            fundamental_context={
+                "earnings": {
+                    "data": {
+                        "dividend": {
+                            "currency": "USD",
+                            "ttm_cash_dividend_per_share": 0.0,
+                            "ttm_event_count": 0,
+                            "ttm_dividend_yield_pct": 0.0,
+                            "events": [],
+                        }
+                    }
+                }
+            },
+            dashboard={
+                "core_conclusion": {"one_sentence": "观望等待确认", "signal_type": "🟡持有观望"},
+                "intelligence": {"risk_alerts": []},
+                "battle_plan": {"sniper_points": {"stop_loss": "3450元"}},
+            },
+        )
+        fake_hist = {
+            "history_by_code": {
+                "2454.TW": [
+                    {
+                        "created_at": "2026-11-28 12:12:41",
+                        "sentiment_score": 60,
+                        "operation_advice": "持有",
+                        "trend_prediction": "震荡",
+                    }
+                ]
+            }
+        }
+        with patch.object(svc, "_get_history_compare_context", return_value=fake_hist):
+            report = svc.generate_dashboard_report([res], report_date="2026-11-29")
+
+        self.assertIn("### 📜 历史信号对比", report)
+        self.assertIn("2026-11-28 12:12", report)
+        self.assertIn("60（本次 52，-8）", report)
+        self.assertNotIn("### 💵 股东回报", report)
+
 
 if __name__ == "__main__":
     unittest.main()

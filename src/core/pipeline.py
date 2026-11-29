@@ -1499,6 +1499,7 @@ class StockAnalysisPipeline:
                 'rsi_signal': getattr(trend_result, 'rsi_signal', '') or '',
                 'atr_14': getattr(trend_result, 'atr_14', 0.0) or 0.0,
                 'atr_pct': getattr(trend_result, 'atr_pct', 0.0) or 0.0,
+                'history_bars_count': getattr(trend_result, 'history_bars_count', 0) or 0,
             }
 
         # Issue #234：盘中分析使用实时 OHLC 与趋势 MA 覆盖 today。

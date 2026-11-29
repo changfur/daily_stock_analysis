@@ -46,6 +46,7 @@ from src.report_language import (
     localize_chip_health,
     localize_conflict_severity,
     localize_consensus_level,
+    localize_operation_advice,
     localize_strategy_signal,
     localize_strategy_skill,
     localize_strategy_conflict_description,
@@ -1376,6 +1377,8 @@ class NotificationService(
         if report_date is None:
             report_date = datetime.now().strftime('%Y-%m-%d')
 
+        history_by_code = self._get_history_compare_context(results).get("history_by_code", {})
+
         # 按评分排序（高分在前）
         sorted_results = sorted(results, key=lambda x: x.sentiment_score, reverse=True)
 
@@ -1664,6 +1667,15 @@ class NotificationService(
 
                 # 财务摘要 / 股东回报 / 关联板块（数据缺失时自动隐藏对应小节）
                 self._append_fundamental_blocks(report_lines, result)
+
+                # 历史信号对比（当 REPORT_HISTORY_COMPARE_N > 0 且存在历史记录时自动显示）
+                self._append_history_comparison(
+                    report_lines,
+                    result,
+                    history_by_code.get(result.code, []),
+                    labels,
+                    report_language,
+                )
 
                 # 如果没有 dashboard，显示传统格式
                 if not dashboard:
@@ -2207,6 +2219,10 @@ class NotificationService(
         # 财务摘要 / 股东回报 / 关联板块（数据缺失时自动隐藏对应小节）
         self._append_fundamental_blocks(lines, result)
 
+        # 历史信号对比（当 REPORT_HISTORY_COMPARE_N > 0 且存在历史记录时自动显示）
+        single_history = self._get_history_compare_context([result]).get("history_by_code", {}).get(result.code, [])
+        self._append_history_comparison(lines, result, single_history, labels, report_language)
+
         lines.append("---")
         if self._should_show_llm_model():
             model_used = normalize_model_used(getattr(result, "model_used", None))
@@ -2389,6 +2405,53 @@ class NotificationService(
             "institution_status": institution_block.get("status"),
         }
 
+    def _append_history_comparison(
+        self,
+        lines: List[str],
+        result: AnalysisResult,
+        history_items: Any,
+        labels: Dict[str, str],
+        report_language: str,
+    ) -> None:
+        """Append historical signal comparison rows when REPORT_HISTORY_COMPARE_N > 0."""
+        if not isinstance(history_items, list) or not history_items:
+            return
+        rows: List[str] = []
+        curr_score = getattr(result, "sentiment_score", None)
+        for idx, item in enumerate(history_items):
+            if not isinstance(item, dict):
+                continue
+            raw_time = str(item.get("created_at") or "").strip()
+            ts = raw_time[:16] if raw_time else "N/A"
+            prev_score = item.get("sentiment_score")
+            if prev_score is not None:
+                score_str = str(prev_score)
+                if idx == 0 and isinstance(curr_score, (int, float)) and isinstance(prev_score, (int, float)):
+                    diff = int(curr_score) - int(prev_score)
+                    delta_tag = f"{diff:+d}" if diff != 0 else "0"
+                    if report_language == "en":
+                        score_str = f"{int(prev_score)} (now {int(curr_score)}, {delta_tag})"
+                    else:
+                        score_str = f"{int(prev_score)}（本次 {int(curr_score)}，{delta_tag}）"
+            else:
+                score_str = "N/A"
+            advice_val = (
+                item.get("action_label")
+                or localize_operation_advice(item.get("operation_advice") or "N/A", report_language)
+            )
+            trend_val = localize_trend_prediction(item.get("trend_prediction") or "N/A", report_language)
+            rows.append(f"| {ts} | {score_str} | {advice_val} | {trend_val} |")
+        if not rows:
+            return
+        lines.extend([
+            f"### 📜 {labels['history_compare_heading']}",
+            "",
+            f"| {labels['time_label']} | {labels['score_label']} | {labels['advice_label']} | {labels['trend_label']} |",
+            "|------|------|------|------|",
+            *rows,
+            "",
+        ])
+
     def _append_fundamental_blocks(self, lines: List[str], result: AnalysisResult) -> None:
         """Append 财务摘要 / 股东回报 / 关联板块 markdown blocks.
 
@@ -2466,13 +2529,22 @@ class NotificationService(
             latest_event = {}
 
         ttm_event_count = dividend.get("ttm_event_count")
+        raw_cash = dividend.get("ttm_cash_dividend_per_share")
+        raw_yield = dividend.get("ttm_dividend_yield_pct")
         cells = {
-            "ttm_cash": self._format_per_share(dividend.get("ttm_cash_dividend_per_share"), dividend_currency),
+            "ttm_cash": self._format_per_share(raw_cash, dividend_currency),
             "ttm_count": str(ttm_event_count) if isinstance(ttm_event_count, int) else "N/A",
-            "ttm_yield": self._format_percent(dividend.get("ttm_dividend_yield_pct")),
+            "ttm_yield": self._format_percent(raw_yield),
             "latest_ex": self._format_text(latest_event.get("ex_dividend_date") or latest_event.get("event_date")),
         }
         if all(v == "N/A" for v in cells.values()):
+            return
+        # Hide noise-only all-zero shareholder-return tables for non-dividend growth stocks
+        has_positive_cash = isinstance(raw_cash, (int, float)) and not isinstance(raw_cash, bool) and raw_cash > 0
+        has_positive_yield = isinstance(raw_yield, (int, float)) and not isinstance(raw_yield, bool) and raw_yield > 0
+        has_positive_count = isinstance(ttm_event_count, int) and not isinstance(ttm_event_count, bool) and ttm_event_count > 0
+        has_latest_ex = cells["latest_ex"] != "N/A"
+        if not (has_positive_cash or has_positive_yield or has_positive_count or has_latest_ex):
             return
 
         lines.extend([
