@@ -559,13 +559,19 @@ class StockTrendAnalyzer:
             result.macd_signal = "⚠️ DIF下穿零轴，趋势转弱"
         elif result.macd_dif > 0 and result.macd_dea > 0:
             result.macd_status = MACDStatus.BULLISH
-            result.macd_signal = "✓ 多头排列，持续上涨"
+            if result.macd_dif >= result.macd_dea:
+                result.macd_signal = "✓ 零轴上多头排列，动能偏多"
+            else:
+                result.macd_signal = "⚠️ 零轴上回调，多头动能转弱"
         elif result.macd_dif < 0 and result.macd_dea < 0:
             result.macd_status = MACDStatus.BEARISH
-            result.macd_signal = "⚠ 空头排列，持续下跌"
+            if result.macd_dif > result.macd_dea:
+                result.macd_signal = "↗ 零轴下红柱修复，空头动能收敛"
+            else:
+                result.macd_signal = "⚠ 零轴下空头排列，动能偏弱"
         else:
             result.macd_status = MACDStatus.BULLISH
-            result.macd_signal = " MACD 中性区域"
+            result.macd_signal = "MACD 中性区域"
 
     def _analyze_rsi(self, df: pd.DataFrame, result: TrendAnalysisResult) -> None:
         """

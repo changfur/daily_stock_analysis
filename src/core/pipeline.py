@@ -1288,7 +1288,11 @@ class StockAnalysisPipeline:
                 sniper_context = enhanced_context
                 if trend_result is not None:
                     sniper_context = {**enhanced_context, "trend_result": self._safe_to_dict(trend_result)}
-                validate_sniper_price_sanity(result, sniper_context)
+                self._validate_and_repair_sniper_points(
+                    result,
+                    sniper_context,
+                    is_cancelled=_is_current_stock_cancelled,
+                )
 
             if result:
                 self._append_daily_data_source(result, context, analysis_target)
@@ -2288,7 +2292,7 @@ class StockAnalysisPipeline:
                             ),
                         )
                     )
-                validate_sniper_price_sanity(result, initial_context)
+                self._validate_and_repair_sniper_points(result, initial_context)
 
             if result:
                 self._append_daily_data_source(
@@ -2865,6 +2869,54 @@ class StockAnalysisPipeline:
         if explicit_action is None and isinstance(getattr(result, "dashboard", None), dict):
             explicit_action = result.dashboard.get("action")
         return populate_decision_action_fields(result, explicit_action=explicit_action)
+
+    def _validate_and_repair_sniper_points(
+        self,
+        result: Optional[AnalysisResult],
+        context: Optional[Dict[str, Any]] = None,
+        *,
+        is_cancelled: Optional[Callable[[], bool]] = None,
+    ) -> List[str]:
+        """Validate LLM sniper points and run at most one lightweight repair on inversion."""
+        if not result:
+            return []
+        warnings = validate_sniper_price_sanity(result, context, emit_log=False)
+        dash = getattr(result, "dashboard", None)
+        ps = (
+            dash.get("data_perspective", {}).get("price_sanity", {})
+            if isinstance(dash, dict) and isinstance(dash.get("data_perspective"), dict)
+            else {}
+        )
+        if ps.get("inverted"):
+            cancelled = bool(is_cancelled()) if callable(is_cancelled) else False
+            analyzer = getattr(self, "analyzer", None)
+            repair_fn = getattr(analyzer, "repair_inverted_sniper_points", None)
+            if not cancelled and callable(repair_fn):
+                try:
+                    repaired = repair_fn(result, context, warnings)
+                    if repaired is True:
+                        refreshed_ps = (
+                            result.dashboard.get("data_perspective", {}).get("price_sanity", {})
+                            if isinstance(getattr(result, "dashboard", None), dict)
+                            and isinstance(result.dashboard.get("data_perspective"), dict)
+                            else {}
+                        )
+                        return list(refreshed_ps.get("warnings") or [])
+                except Exception as exc:
+                    logger.debug(
+                        "[price_sanity] %s(%s) auto-repair skipped (fail-open): %s",
+                        getattr(result, "name", ""),
+                        getattr(result, "code", ""),
+                        exc,
+                    )
+        if warnings:
+            logger.warning(
+                "[price_sanity] %s(%s) sniper point sanity warnings: %s",
+                getattr(result, "name", ""),
+                getattr(result, "code", ""),
+                ",".join(warnings),
+            )
+        return warnings
 
     @staticmethod
     def _refresh_decision_action_for_final_result(

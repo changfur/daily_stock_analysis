@@ -972,6 +972,178 @@ class TestAnalyticalQualityUpgrades(unittest.TestCase):
         cjk_found = re.findall(r"[\u4e00-\u9fff]", en_prompt)
         self.assertEqual(cjk_found, [], f"Unexpected CJK chars in English prompt: {cjk_found[:10]}")
 
+    def test_macd_signal_distinguishes_histogram_direction_above_and_below_zero(self):
+        import pandas as pd
+        from src.stock_analyzer import MACDStatus, StockTrendAnalyzer, TrendAnalysisResult
+
+        analyzer = StockTrendAnalyzer()
+
+        # Below zero with DIF > DEA (positive histogram rebound, like 2454.TW)
+        df_rebound = pd.DataFrame(
+            {
+                "MACD_DIF": [-150.0] * 25 + [-140.0, -135.0],
+                "MACD_DEA": [-160.0] * 25 + [-159.0, -158.0],
+                "MACD_BAR": [20.0] * 25 + [38.0, 46.0],
+            }
+        )
+        res_rebound = TrendAnalysisResult(code="2454.TW")
+        analyzer._analyze_macd(df_rebound, res_rebound)
+        self.assertEqual(res_rebound.macd_status, MACDStatus.BEARISH)
+        self.assertIn("红柱修复", res_rebound.macd_signal)
+        self.assertNotIn("持续下跌", res_rebound.macd_signal)
+
+        # Above zero with DIF < DEA (negative histogram fading)
+        df_fading = pd.DataFrame(
+            {
+                "MACD_DIF": [10.0] * 25 + [8.0, 7.0],
+                "MACD_DEA": [12.0] * 25 + [11.0, 10.0],
+                "MACD_BAR": [-4.0] * 25 + [-6.0, -6.0],
+            }
+        )
+        res_fading = TrendAnalysisResult(code="2330.TW")
+        analyzer._analyze_macd(df_fading, res_fading)
+        self.assertEqual(res_fading.macd_status, MACDStatus.BULLISH)
+        self.assertIn("动能转弱", res_fading.macd_signal)
+        self.assertNotIn("持续上涨", res_fading.macd_signal)
+
+    def test_sniper_point_auto_repair_fixes_inversion_and_clears_warning(self):
+        import json
+        from unittest.mock import MagicMock
+        from src.analyzer import AnalysisResult, GeminiAnalyzer
+        from src.core.pipeline import StockAnalysisPipeline
+
+        res = AnalysisResult(
+            code="MP",
+            name="MP Materials Corp.",
+            sentiment_score=25,
+            trend_prediction="看空",
+            operation_advice="观望",
+            decision_type="hold",
+            risk_warning="既有基本面风险",
+            dashboard={
+                "core_conclusion": {
+                    "position_advice": {
+                        "has_position": "若跌破33.00美元止损",
+                    }
+                },
+                "intelligence": {
+                    "risk_alerts": ["既有基本面风险"],
+                },
+                "battle_plan": {
+                    "sniper_points": {
+                        "ideal_buy": "34.50美元（回踩前低）",
+                        "secondary_buy": "31.90美元（52周低位支撑）",
+                        "stop_loss": "33.00美元（跌破支撑区）",
+                        "take_profit": "41.00美元（50日均线压力）",
+                    },
+                    "position_strategy": {
+                        "risk_control": "跌破33.00美元严格止损",
+                    },
+                },
+            },
+        )
+        analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
+        analyzer.generate_text = MagicMock(
+            return_value=json.dumps(
+                {
+                    "ideal_buy": "34.50美元（回踩前低支撑）",
+                    "secondary_buy": "31.90美元（52周低位强支撑）",
+                    "stop_loss": "30.20美元（跌破52周低位并留出ATR缓冲）",
+                    "take_profit": "41.00美元（50日均线压力位）",
+                    "risk_control": "跌破30.20美元严格止损离场",
+                    "has_position": "反弹减仓，跌破30.20美元果断止损",
+                },
+                ensure_ascii=False,
+            )
+        )
+        pipe = object.__new__(StockAnalysisPipeline)
+        pipe.analyzer = analyzer
+
+        warnings = pipe._validate_and_repair_sniper_points(
+            res,
+            {"today": {"close": 35.81}, "trend_analysis": {"atr_14": 1.8}},
+        )
+        self.assertEqual(warnings, [])
+        self.assertEqual(analyzer.generate_text.call_count, 1)
+        ps = res.dashboard["data_perspective"]["price_sanity"]
+        self.assertFalse(ps["inverted"])
+        self.assertEqual(ps["status"], "ok")
+        self.assertTrue(ps["auto_repaired"])
+        self.assertEqual(ps["stop_loss"], 30.2)
+        self.assertIn("30.20", res.dashboard["battle_plan"]["position_strategy"]["risk_control"])
+        self.assertEqual(res.dashboard["intelligence"]["risk_alerts"], ["既有基本面风险"])
+        self.assertEqual(res.risk_warning, "既有基本面风险")
+
+    def test_sniper_point_auto_repair_fails_open_on_bad_candidate_and_skips_when_valid(self):
+        import json
+        from unittest.mock import MagicMock
+        from src.analyzer import AnalysisResult, GeminiAnalyzer
+        from src.core.pipeline import StockAnalysisPipeline
+
+        # 1. Bad repair candidate (still inverted) keeps original points & warning
+        bad_res = AnalysisResult(
+            code="SNDK",
+            name="Sandisk Corporation",
+            sentiment_score=10,
+            trend_prediction="看空",
+            operation_advice="卖出",
+            decision_type="sell",
+            dashboard={
+                "intelligence": {"risk_alerts": []},
+                "battle_plan": {
+                    "sniper_points": {
+                        "ideal_buy": "85.00美元",
+                        "secondary_buy": "80.00美元",
+                        "stop_loss": "80.00美元",
+                        "take_profit": "100.50美元",
+                    }
+                },
+            },
+        )
+        analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
+        analyzer.generate_text = MagicMock(
+            return_value=json.dumps(
+                {
+                    "ideal_buy": "85.00美元",
+                    "secondary_buy": "80.00美元",
+                    "stop_loss": "82.00美元",  # still inverted!
+                    "take_profit": "100.50美元",
+                }
+            )
+        )
+        pipe = object.__new__(StockAnalysisPipeline)
+        pipe.analyzer = analyzer
+
+        warnings = pipe._validate_and_repair_sniper_points(bad_res, {"today": {"close": 85.36}})
+        self.assertIn("stop_loss_above_secondary_buy", warnings)
+        self.assertTrue(bad_res.dashboard["data_perspective"]["price_sanity"]["inverted"])
+        self.assertEqual(bad_res.dashboard["battle_plan"]["sniper_points"]["stop_loss"], "80.00美元")
+        self.assertTrue(any("倒挂" in a for a in bad_res.dashboard["intelligence"]["risk_alerts"]))
+
+        # 2. Already valid points trigger ZERO repair LLM calls
+        valid_res = AnalysisResult(
+            code="AAPL",
+            name="Apple Inc.",
+            sentiment_score=52,
+            trend_prediction="震荡",
+            operation_advice="观望",
+            decision_type="hold",
+            dashboard={
+                "battle_plan": {
+                    "sniper_points": {
+                        "ideal_buy": "350.00美元",
+                        "secondary_buy": "348.00美元",
+                        "stop_loss": "345.00美元",
+                        "take_profit": "365.00美元",
+                    }
+                }
+            },
+        )
+        analyzer.generate_text.reset_mock()
+        valid_warnings = pipe._validate_and_repair_sniper_points(valid_res, {"today": {"close": 355.0}})
+        self.assertEqual(valid_warnings, [])
+        self.assertEqual(analyzer.generate_text.call_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

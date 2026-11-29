@@ -10,6 +10,7 @@ A股自选股智能分析系统 - AI分析层
 3. 解析 LLM 响应为结构化 AnalysisResult
 """
 
+import copy
 import json
 import logging
 import math
@@ -4425,6 +4426,242 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             logger.error("[generate_text] LLM call failed: %s", exc)
             return None
 
+    def repair_inverted_sniper_points(
+        self,
+        result: "AnalysisResult",
+        context: Optional[Dict[str, Any]] = None,
+        initial_warnings: Optional[List[str]] = None,
+    ) -> bool:
+        """Attempt one lightweight LLM self-correction when sniper points are inverted.
+
+        Only runs when ``validate_sniper_price_sanity`` flagged ``inverted=True``.
+        Sends a compact prompt containing only the conflicting sniper levels and key
+        price references, verifies the repaired levels on a copy before committing,
+        and strictly fails open (keeping the original result and warning) on any error.
+        """
+        if not result or not isinstance(getattr(result, "dashboard", None), dict):
+            return False
+        dp = result.dashboard.get("data_perspective")
+        ps = dp.get("price_sanity") if isinstance(dp, dict) else None
+        if not isinstance(ps, dict) or not ps.get("inverted"):
+            return False
+
+        raw_points = _extract_raw_sniper_points(result)
+        if not raw_points:
+            return False
+
+        ctx = context if isinstance(context, dict) else {}
+        trend_analysis = ctx.get("trend_analysis") if isinstance(ctx.get("trend_analysis"), dict) else {}
+        today = ctx.get("today") if isinstance(ctx.get("today"), dict) else {}
+        fundamental_ctx = ctx.get("fundamental_context") if isinstance(ctx.get("fundamental_context"), dict) else {}
+        earnings_data = (
+            (fundamental_ctx.get("earnings") or {}).get("data", {})
+            if isinstance(fundamental_ctx.get("earnings"), dict)
+            else {}
+        )
+        lt_pos = earnings_data.get("long_term_position") if isinstance(earnings_data, dict) else {}
+        if not isinstance(lt_pos, dict):
+            lt_pos = {}
+
+        code = str(getattr(result, "code", "") or "")
+        name = str(getattr(result, "name", "") or code)
+        report_lang = normalize_report_language(getattr(result, "report_language", "zh"))
+        english = report_lang in ("en", "ko")
+        is_us = bool(re.match(r"^[A-Z]{1,6}(?:[.-][A-Z]{1,2})?$", code.upper()))
+        currency_hint = ("USD" if english else "美元") if is_us else ("local currency" if english else "对应市场币别（台股/A股用元，港股用港元）")
+
+        battle_plan = result.dashboard.get("battle_plan") if isinstance(result.dashboard.get("battle_plan"), dict) else {}
+        pos_strategy = battle_plan.get("position_strategy") if isinstance(battle_plan.get("position_strategy"), dict) else {}
+        core_conc = result.dashboard.get("core_conclusion") if isinstance(result.dashboard.get("core_conclusion"), dict) else {}
+        pos_advice = core_conc.get("position_advice") if isinstance(core_conc.get("position_advice"), dict) else {}
+        curr_risk_ctrl = str(pos_strategy.get("risk_control") or "").strip()
+        curr_has_pos = str(pos_advice.get("has_position") or "").strip()
+
+        ref_parts: List[str] = []
+        if ps.get("current_price") is not None:
+            ref_parts.append(f"Spot={ps['current_price']}")
+        for label, val in (
+            ("MA5", today.get("ma5")),
+            ("MA10", today.get("ma10")),
+            ("MA20", today.get("ma20")),
+            ("MA200", lt_pos.get("ma200")),
+            ("52wLow", lt_pos.get("week52_low")),
+            ("52wHigh", lt_pos.get("week52_high")),
+        ):
+            fv = _extract_positive_finite_float(val)
+            if fv is not None:
+                ref_parts.append(f"{label}={fv:.2f}")
+        atr_14 = _extract_positive_finite_float(trend_analysis.get("atr_14"))
+        if atr_14 is not None:
+            ref_parts.append(f"ATR14={atr_14:.2f} (1.5xATR={atr_14 * 1.5:.2f})")
+
+        warnings_list = list(initial_warnings or ps.get("warnings") or [])
+        warnings_str = ", ".join(warnings_list) or "inverted_sniper_points"
+        action_label = str(getattr(result, "operation_advice", "") or getattr(result, "decision_type", "") or "")
+
+        if english:
+            repair_prompt = (
+                f"You are auditing your own sniper price levels for {name} ({code}, stance: {action_label}).\n"
+                f"Reference prices: {', '.join(ref_parts) or 'N/A'} (currency: {currency_hint}).\n"
+                f"Current sniper levels:\n"
+                f"- ideal_buy: {raw_points.get('ideal_buy', 'N/A')}\n"
+                f"- secondary_buy: {raw_points.get('secondary_buy', 'N/A')}\n"
+                f"- stop_loss: {raw_points.get('stop_loss', 'N/A')}\n"
+                f"- take_profit: {raw_points.get('take_profit', 'N/A')}\n"
+                f"Detected sanity issue(s): {warnings_str}.\n"
+                f"Current risk_control: {curr_risk_ctrl or 'N/A'}\n"
+                f"Current has_position: {curr_has_pos or 'N/A'}\n\n"
+                "Fix ONLY the sniper price ordering so that stop_loss is strictly BELOW every numeric buy point "
+                "(stop_loss < min(ideal_buy, secondary_buy)) and take_profit is strictly ABOVE buy points. "
+                "If only one entry zone is appropriate, set secondary_buy to \"N/A\". "
+                "Keep concise labels and explanations in the same style and currency. "
+                "Update risk_control and has_position only if they referenced an old conflicting stop-loss price.\n"
+                "Return ONLY a valid JSON object with keys: "
+                "\"ideal_buy\", \"secondary_buy\", \"stop_loss\", \"take_profit\", \"risk_control\", \"has_position\"."
+            )
+        else:
+            repair_prompt = (
+                f"请复核并修正你刚才为 {name}（{code}，当前操作建议：{action_label}）生成的狙击点位。\n"
+                f"参考价位：{', '.join(ref_parts) or '无'}（币别须统一使用：{currency_hint}）。\n"
+                f"当前点位（存在逻辑倒挂）：\n"
+                f"- ideal_buy（理想买入点）：{raw_points.get('ideal_buy', 'N/A')}\n"
+                f"- secondary_buy（次优买入点）：{raw_points.get('secondary_buy', 'N/A')}\n"
+                f"- stop_loss（止损位）：{raw_points.get('stop_loss', 'N/A')}\n"
+                f"- take_profit（目标位）：{raw_points.get('take_profit', 'N/A')}\n"
+                f"检测到的异常：{warnings_str}。\n"
+                f"当前 risk_control：{curr_risk_ctrl or '无'}\n"
+                f"当前 has_position：{curr_has_pos or '无'}\n\n"
+                "修正要求：\n"
+                "1. 严格满足 止损位 < 所有数值买入点（ideal_buy 与 secondary_buy），且目标位 > 买入点；\n"
+                "2. 参考 ATR14 波动缓冲与下方支撑合理拉开止损距离；若只需单一买点可将 secondary_buy 设为 \"N/A\"；\n"
+                "3. 仅修正点位及与旧止损价冲突的 risk_control / has_position 措辞，保持原有简洁格式与币别；\n"
+                "4. 仅输出一个合法 JSON 对象，包含键：\"ideal_buy\"、\"secondary_buy\"、\"stop_loss\"、\"take_profit\"、\"risk_control\"、\"has_position\"，不要附加额外解释。"
+            )
+
+        try:
+            raw_text = self.generate_text(repair_prompt, max_tokens=768, temperature=0.3)
+        except Exception as exc:
+            logger.info("[price_sanity] %s(%s) auto-repair LLM call failed (fail-open): %s", name, code, exc)
+            return False
+
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            return False
+
+        cleaned = raw_text.strip()
+        if cleaned.startswith("```"):
+            cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+            cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+        start_idx = cleaned.find("{")
+        end_idx = cleaned.rfind("}")
+        if start_idx == -1 or end_idx <= start_idx:
+            return False
+        json_snippet = cleaned[start_idx:end_idx + 1]
+
+        parsed: Any = None
+        try:
+            parsed = json.loads(json_snippet)
+        except Exception:
+            try:
+                import json_repair
+                parsed = json_repair.loads(json_snippet)
+            except Exception:
+                return False
+        if not isinstance(parsed, dict):
+            return False
+
+        candidate_points: Dict[str, str] = {}
+        for key in ("ideal_buy", "secondary_buy", "stop_loss", "take_profit"):
+            val = parsed.get(key)
+            if isinstance(val, (int, float)) and math.isfinite(float(val)):
+                candidate_points[key] = str(val)
+            elif isinstance(val, str) and val.strip():
+                candidate_points[key] = val.strip()
+
+        if "stop_loss" not in candidate_points:
+            return False
+
+        # Verify on a deep copy first so a bad repair never corrupts the original result.
+        candidate = copy.deepcopy(result)
+        cand_bp = candidate.dashboard.setdefault("battle_plan", {})
+        if not isinstance(cand_bp, dict):
+            return False
+        cand_sp = cand_bp.setdefault("sniper_points", {})
+        if not isinstance(cand_sp, dict):
+            return False
+        for key, val in candidate_points.items():
+            cand_sp[key] = val
+
+        validate_sniper_price_sanity(candidate, context, emit_log=False)
+        cand_ps = (
+            candidate.dashboard.get("data_perspective", {}).get("price_sanity", {})
+            if isinstance(candidate.dashboard.get("data_perspective"), dict)
+            else {}
+        )
+        if cand_ps.get("inverted") or cand_ps.get("stop_loss") is None:
+            logger.info(
+                "[price_sanity] %s(%s) auto-repair candidate still invalid (%s); keeping original warning",
+                name,
+                code,
+                ",".join(cand_ps.get("warnings") or []),
+            )
+            return False
+
+        had_entry = ps.get("ideal_buy") is not None or ps.get("secondary_buy") is not None
+        has_repaired_entry = cand_ps.get("ideal_buy") is not None or cand_ps.get("secondary_buy") is not None
+        if had_entry and not has_repaired_entry:
+            return False
+
+        # Commit repaired sniper points and optional synced advice onto result.
+        target_bp = result.dashboard.setdefault("battle_plan", {})
+        if isinstance(target_bp, dict):
+            target_sp = target_bp.setdefault("sniper_points", {})
+            if isinstance(target_sp, dict):
+                for key, val in candidate_points.items():
+                    target_sp[key] = val
+            new_risk_ctrl = parsed.get("risk_control")
+            if isinstance(new_risk_ctrl, str) and new_risk_ctrl.strip() and new_risk_ctrl.strip().upper() != "N/A":
+                target_ps = target_bp.setdefault("position_strategy", {})
+                if isinstance(target_ps, dict):
+                    target_ps["risk_control"] = new_risk_ctrl.strip()
+
+        new_has_pos = parsed.get("has_position")
+        if isinstance(new_has_pos, str) and new_has_pos.strip() and new_has_pos.strip().upper() != "N/A":
+            target_cc = result.dashboard.setdefault("core_conclusion", {})
+            if isinstance(target_cc, dict):
+                target_pa = target_cc.setdefault("position_advice", {})
+                if isinstance(target_pa, dict):
+                    target_pa["has_position"] = new_has_pos.strip()
+
+        # Remove previously prepended inverted warning before re-validating.
+        warning_text = _build_sniper_inverted_warning(getattr(result, "report_language", "zh"))
+        intel = result.dashboard.get("intelligence")
+        if isinstance(intel, dict) and isinstance(intel.get("risk_alerts"), list):
+            intel["risk_alerts"] = [item for item in intel["risk_alerts"] if item != warning_text]
+        existing_rw = str(getattr(result, "risk_warning", None) or "").strip()
+        if existing_rw == warning_text:
+            result.risk_warning = ""
+        elif existing_rw.startswith(warning_text):
+            cleaned_rw = existing_rw[len(warning_text):].lstrip("；; ").strip()
+            result.risk_warning = cleaned_rw
+
+        validate_sniper_price_sanity(result, context, emit_log=True)
+        final_ps = (
+            result.dashboard.get("data_perspective", {}).get("price_sanity")
+            if isinstance(result.dashboard.get("data_perspective"), dict)
+            else None
+        )
+        if isinstance(final_ps, dict):
+            final_ps["auto_repaired"] = True
+            final_ps["repaired_from_warnings"] = warnings_list
+
+        logger.info(
+            "[price_sanity] %s(%s) auto-repaired inverted sniper points in 1 follow-up check (was: %s)",
+            name,
+            code,
+            warnings_str,
+        )
+        return True
+
     def get_generation_backend_identity(self) -> Tuple[str, str]:
         """Return the configured primary backend identity for live diagnostics."""
         backend_id, _fallback_backend_id = self._resolve_generation_backend_config()
@@ -5762,6 +5999,10 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                     _macd_status_raw,
                     _macd_status_raw if _macd_status_raw.isascii() else "",
                 )
+                if _macd_en_label == "Bearish" and _macd_bar > 0:
+                    _macd_en_label = "Below Zero (rebounding, positive histogram)"
+                elif _macd_en_label == "Bullish" and _macd_bar < 0:
+                    _macd_en_label = "Above Zero (momentum fading, negative histogram)"
                 _extra_trend_rows_en.append(
                     f"| MACD (12,26,9) | DIF {_macd_dif:.2f} / DEA {_macd_dea:.2f} / Hist {_macd_bar:+.2f} | {_macd_en_label} |"
                 )
