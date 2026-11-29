@@ -1314,6 +1314,36 @@ class TestAnalyticalQualityUpgrades(unittest.TestCase):
         ])
         self.assertEqual(titles.count("Dup story"), 1)
 
+    def test_format_amount_uses_market_currency_and_google_rss_sanitizes_xml_control_chars(self):
+        from unittest.mock import MagicMock, patch
+        from src.analyzer import GeminiAnalyzer
+        from src.search_service import GoogleNewsRSSSearchProvider
+
+        analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
+        self.assertEqual(analyzer._format_amount(3_352_000_000, stock_code="TSM"), "33.52 亿美元")
+        self.assertEqual(analyzer._format_amount(31_514_000_000, stock_code="2454.TW"), "315.14 亿元")
+        self.assertEqual(analyzer._format_amount(500_000_000, stock_code="00700.HK"), "5.00 亿港元")
+        snap = analyzer._build_market_snapshot({"code": "NVDA", "today": {"amount": 2_500_000_000}})
+        self.assertEqual(snap["amount"], "25.00 亿美元")
+
+        # RSS payload containing an illegal XML 1.0 control byte (\x0b / \x07) must parse cleanly
+        bad_xml = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<rss><channel><item>'
+            b'<title>NVDA beats\x0b estimates - Reuters</title>'
+            b'<link>https://example.com/nvda</link>'
+            b'<source>Reuters</source>'
+            b'<pubDate>Sun, 29 Nov 2026 08:00:00 GMT</pubDate>'
+            b'<description>Strong\x07 demand</description>'
+            b'</item></channel></rss>'
+        )
+        fake_resp = MagicMock(status_code=200, content=bad_xml)
+        with patch("requests.get", return_value=fake_resp):
+            res = GoogleNewsRSSSearchProvider().search("NVDA stock", max_results=3, days=3)
+        self.assertTrue(res.success)
+        self.assertEqual(len(res.results), 1)
+        self.assertIn("NVDA beats", res.results[0].title)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [修复] 修正美股/港股/日韩股在行情快照成交额与 Prompt 市值中的币别单位（`GeminiAnalyzer._format_amount` 改按市场代码显示 `亿美元` / `亿港元` / `亿日元`，不再一律显示 `亿元`）。
+- [修复] `GoogleNewsRSSSearchProvider` 在解析 RSS XML 前自动过滤 XML 1.0 非法控制字节，防止单条新闻含非法字符导致整包查询解析失败。
 - [改进] 美股大盘复盘新闻检索（`US_PROFILE` / `MarketAnalyzer.search_market_news`）优化为中性宏观与市场催化组合（`US stock market`、`Wall Street stock market`、`(Trump OR Fed) stock market`、`(川普 OR 聯準會) 美股`），并改为跨查询轮询交错合并与 URL/标题去重，避免单一议题偏置并确保各类宏观催化都能稳定进入 `news[:6]` 复盘窗口。
 - [修复] 完善刚上市次新股（历史日线 `< 20` 根，如 `ANT`）技术分析降级路径：`StockTrendAnalyzer` 改为计算已有短期均线/乖离率并给予中性 `50/100` 起评（不再误报 `0/100`）；分析 Prompt 在历史不足 45 日或 `MA50==MA200` 时自动隐藏假季线/年线并附带次新股评估指引。
 - [改进] 默认 Markdown 仪表盘与单股报告（`src/notification.py`）接入 `REPORT_HISTORY_COMPARE_N` 历史信号对比渲染，自动展示近 N 次评分（含较上次增减差值）、操作建议与趋势变化。

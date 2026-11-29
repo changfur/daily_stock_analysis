@@ -2342,7 +2342,8 @@ class GoogleNewsRSSSearchProvider(BaseSearchProvider):
                     error_message=f"HTTP {response.status_code}",
                     search_time=elapsed,
                 )
-            root = ET.fromstring(response.content)
+            xml_bytes = re.sub(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]", b"", response.content)
+            root = ET.fromstring(xml_bytes)
         except Exception as exc:
             elapsed = time.time() - start_time
             logger.warning("[%s] Search '%s' failed: %s", self.name, clean_query, exc)

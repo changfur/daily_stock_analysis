@@ -5138,7 +5138,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             [
                 f"| {pct_chg_label} | {today.get('pct_chg', 'N/A')}% |",
                 f"| {volume_label} | {self._format_volume(today.get('volume'), report_language)} |",
-                f"| {amount_label} | {self._format_amount(today.get('amount'), report_language)} |",
+                f"| {amount_label} | {self._format_amount(today.get('amount'), report_language, stock_code=code)} |",
             ]
         )
         quote_rows_text = "\n".join(quote_rows)
@@ -5270,8 +5270,8 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 | **换手率** | **{turnover_display}** | |
 | 市盈率(动态) | {rt.get('pe_ratio', 'N/A')} | |
 | 市净率 | {rt.get('pb_ratio', 'N/A')} | |
-| 总市值 | {self._format_amount(rt.get('total_mv'))} | |
-| 流通市值 | {self._format_amount(rt.get('circ_mv'))} | |
+| 总市值 | {self._format_amount(rt.get('total_mv'), stock_code=code)} | |
+| 流通市值 | {self._format_amount(rt.get('circ_mv'), stock_code=code)} | |
 | 60日涨跌幅 | {rt.get('change_60d', 'N/A')}% | 中期表现 |
 """
 
@@ -6657,18 +6657,41 @@ Output the complete Decision Dashboard in JSON format."""
         else:
             return f"{volume:.0f} 股"
     
-    def _format_amount(self, amount: Optional[float], report_language: str = "zh") -> str:
-        """格式化成交额显示"""
+    @staticmethod
+    def _resolve_amount_currency_zh(stock_code: Optional[str]) -> str:
+        code = str(stock_code or "").strip().upper()
+        if not code:
+            return "元"
+        if code.endswith((".TW", ".TWO", ".SS", ".SZ", ".BJ")):
+            return "元"
+        if code.startswith("HK") or code.endswith(".HK"):
+            return "港元"
+        if code.endswith(".T"):
+            return "日元"
+        if code.endswith((".KS", ".KQ")):
+            return "韩元"
+        if re.match(r"^[A-Z]{1,6}(?:[.-][A-Z]{1,2})?$", code):
+            return "美元"
+        return "元"
+
+    def _format_amount(
+        self,
+        amount: Optional[float],
+        report_language: str = "zh",
+        stock_code: Optional[str] = None,
+    ) -> str:
+        """格式化成交额/市值显示"""
         if amount is None:
             return 'N/A'
         if normalize_report_language(report_language) in ("en", "ko"):
             return self._format_scaled_number_en(amount)
+        unit = self._resolve_amount_currency_zh(stock_code)
         if amount >= 1e8:
-            return f"{amount / 1e8:.2f} 亿元"
+            return f"{amount / 1e8:.2f} 亿{unit}"
         elif amount >= 1e4:
-            return f"{amount / 1e4:.2f} 万元"
+            return f"{amount / 1e4:.2f} 万{unit}"
         else:
-            return f"{amount:.0f} 元"
+            return f"{amount:.0f} {unit}"
 
     @staticmethod
     def _format_scaled_number_en(value: float) -> str:
@@ -6734,7 +6757,7 @@ Output the complete Decision Dashboard in JSON format."""
             "change_amount": self._format_price(change_amount),
             "amplitude": self._format_percent(amplitude),
             "volume": self._format_volume(today.get('volume')),
-            "amount": self._format_amount(today.get('amount')),
+            "amount": self._format_amount(today.get('amount'), stock_code=context.get('code')),
         }
 
         if realtime:
