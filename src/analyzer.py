@@ -2581,7 +2581,7 @@ class GeminiAnalyzer:
 
 1. **核心结论先行**：一句话说清该买该卖
 2. **分持仓建议**：空仓者和持仓者给不同建议
-3. **精确狙击点**：必须给出具体价格，不说模糊的话
+3. **精确狙击点与白话表达**：所有买入/止损/目标建议必须给出具体价格并用通俗白话说明，不说模糊的话，禁止只写“执行 ATR 动态止损”等未解释的专业术语而不给具体价位
 4. **检查清单可视化**：用 ✅⚠️❌ 明确显示每项检查结果
 5. **风险优先级**：舆情中的风险点要醒目标出
 
@@ -2767,7 +2767,7 @@ class GeminiAnalyzer:
 
 1. **核心结论先行**：一句话说清该买该卖
 2. **分持仓建议**：空仓者和持仓者给不同建议
-3. **精确狙击点**：必须给出具体价格，不说模糊的话
+3. **精确狙击点与白话表达**：所有买入/止损/目标建议必须给出具体价格并用通俗白话说明，不说模糊的话，禁止只写“执行 ATR 动态止损”等未解释的专业术语而不给具体价位
 4. **检查清单可视化**：用 ✅⚠️❌ 明确显示每项检查结果
 5. **风险优先级**：舆情中的风险点要醒目标出
 
@@ -2903,7 +2903,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 
 1. **Conclusion first**: say clearly in one sentence whether to buy or sell
 2. **Position-specific advice**: give different advice to those without a position and to holders
-3. **Precise sniper levels**: always give concrete prices, never vague wording
+3. **Precise sniper levels in plain language**: always give concrete prices (never vague wording or unexplained jargon such as "follow ATR dynamic stop-loss" without an exact price)
 4. **Visual checklist**: use ✅⚠️❌ to show the result of each check
 5. **Risk priority**: highlight risk points from the news clearly
 
@@ -3172,19 +3172,9 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                         f"Evaluate each active strategy independently ({ids_csv}). "
                         "Do not let short-term technical weakness erase strong medium/long-term fundamental growth or valuation repricing; "
                         "surface both consensus and conflicts explicitly.\n"
-                        "Include a `strategy_synthesis` object inside `dashboard` using this exact schema:\n"
-                        "```json\n"
-                        "\"strategy_synthesis\": {\n"
-                        "  \"final_signal\": \"buy|hold|sell\",\n"
-                        "  \"consensus_level\": \"strong|moderate|weak|conflicting\",\n"
-                        "  \"conflict_severity\": \"none|low|medium|high\",\n"
-                        "  \"conflict_count\": 0,\n"
-                        "  \"confidence\": 0.72,\n"
-                        "  \"supporting_skills\": [{\"skill_id\": \"growth_quality\", \"signal\": \"buy\", \"confidence\": 0.8}],\n"
-                        "  \"opposing_skills\": [{\"skill_id\": \"bull_trend\", \"signal\": \"hold\", \"confidence\": 0.65}],\n"
-                        "  \"conflicts\": [{\"conflict_type\": \"fundamental_vs_technical\", \"severity\": \"medium\", \"participants\": [\"growth_quality\", \"bull_trend\"]}]\n"
-                        "}\n"
-                        "```\n"
+                        "You MUST include `dashboard.strategy_synthesis` in your JSON response using canonical enum values "
+                        "(`final_signal`: `buy|hold|sell`, `consensus_level`: `high|medium|low|insufficient`, "
+                        "`conflict_severity`: `none|low|medium|high`). "
                         "Every active skill_id must appear in either `supporting_skills` or `opposing_skills`.\n"
                     )
                 else:
@@ -3193,20 +3183,10 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                         f"请分别从以上每个激活策略的独立视角评估（{ids_csv}），面向中长线与择时双重视角："
                         "当基本面成长质量/预期重估与短线技术趋势存在分歧时，不要因单一短线弱势直接抹杀中长线价值，"
                         "而应如实呈现在各策略分歧中，并据此区分「右侧追势」与「中长线分批观察」节奏。\n"
-                        "请在最终 JSON 的 `dashboard` 对象内补充 `strategy_synthesis` 字段（严格使用下方英文枚举键名，以便系统渲染与后续按策略回测统计）：\n"
-                        "```json\n"
-                        "\"strategy_synthesis\": {\n"
-                        "  \"final_signal\": \"buy|hold|sell\",\n"
-                        "  \"consensus_level\": \"strong|moderate|weak|conflicting\",\n"
-                        "  \"conflict_severity\": \"none|low|medium|high\",\n"
-                        "  \"conflict_count\": 0,\n"
-                        "  \"confidence\": 0.72,\n"
-                        "  \"supporting_skills\": [{\"skill_id\": \"growth_quality\", \"signal\": \"buy\", \"confidence\": 0.8}],\n"
-                        "  \"opposing_skills\": [{\"skill_id\": \"bull_trend\", \"signal\": \"hold\", \"confidence\": 0.65}],\n"
-                        "  \"conflicts\": [{\"conflict_type\": \"fundamental_vs_technical\", \"severity\": \"medium\", \"participants\": [\"growth_quality\", \"bull_trend\"]}]\n"
-                        "}\n"
-                        "```\n"
-                        "要求：每个激活的 `skill_id` 都必须出现在 `supporting_skills` 或 `opposing_skills` 之一中。\n"
+                        "你必须在最终 JSON 的 `dashboard` 对象内填写 `strategy_synthesis` 字段，且严格使用标准英文枚举值"
+                        "（`final_signal`: `buy|hold|sell`；`consensus_level`: `high|medium|low|insufficient`；"
+                        "`conflict_severity`: `none|low|medium|high`），每个激活的 `skill_id` 都必须出现在 "
+                        "`supporting_skills` 或 `opposing_skills` 之一中。\n"
                     )
             if use_english_template and default_skill_policy == CORE_TRADING_SKILL_POLICY_ZH:
                 default_skill_policy = CORE_TRADING_SKILL_POLICY_EN
@@ -3220,6 +3200,41 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 .replace("{default_skill_policy_section}", default_skill_policy_section)
                 .replace("{skills_section}", skills_section)
             )
+            if len(active_skill_ids) >= 2:
+                if use_english_template:
+                    anchor = '            "strongest_bearish_signal": "Name of the strongest bearish signal"\n        }\n    },'
+                    replacement_block = (
+                        '            "strongest_bearish_signal": "Name of the strongest bearish signal"\n'
+                        '        },\n\n'
+                        '        "strategy_synthesis": {\n'
+                        '            "final_signal": "buy|hold|sell",\n'
+                        '            "consensus_level": "high|medium|low|insufficient",\n'
+                        '            "conflict_severity": "none|low|medium|high",\n'
+                        '            "conflict_count": 0,\n'
+                        '            "confidence": 0.72,\n'
+                        '            "supporting_skills": [{"skill_id": "growth_quality", "signal": "buy", "confidence": 0.8}],\n'
+                        '            "opposing_skills": [{"skill_id": "bull_trend", "signal": "hold", "confidence": 0.65}],\n'
+                        '            "conflicts": [{"conflict_type": "fundamental_vs_technical", "severity": "medium", "participants": ["growth_quality", "bull_trend"]}]\n'
+                        '        }\n    },'
+                    )
+                else:
+                    anchor = '            "strongest_bearish_signal": "最强看空信号名称"\n        }\n    },'
+                    replacement_block = (
+                        '            "strongest_bearish_signal": "最强看空信号名称"\n'
+                        '        },\n\n'
+                        '        "strategy_synthesis": {\n'
+                        '            "final_signal": "buy|hold|sell",\n'
+                        '            "consensus_level": "high|medium|low|insufficient",\n'
+                        '            "conflict_severity": "none|low|medium|high",\n'
+                        '            "conflict_count": 0,\n'
+                        '            "confidence": 0.72,\n'
+                        '            "supporting_skills": [{"skill_id": "growth_quality", "signal": "buy", "confidence": 0.8}],\n'
+                        '            "opposing_skills": [{"skill_id": "bull_trend", "signal": "hold", "confidence": 0.65}],\n'
+                        '            "conflicts": [{"conflict_type": "fundamental_vs_technical", "severity": "medium", "participants": ["growth_quality", "bull_trend"]}]\n'
+                        '        }\n    },'
+                    )
+                if anchor in base_prompt:
+                    base_prompt = base_prompt.replace(anchor, replacement_block, 1)
         if lang == "en":
             return base_prompt + """
 
@@ -6082,16 +6097,16 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 _stop_buf_pct = _atr_pct * 1.5
                 _atr_en_val = f"{_atr_14:.2f} ({_atr_pct:.2f}%)" if _atr_pct > 0 else f"{_atr_14:.2f}"
                 _atr_en_note = (
-                    f"1.5x ATR stop buffer ~{_stop_buf_15:.2f} ({_stop_buf_pct:.1f}%); size stop-loss to volatility"
+                    f"1.5x ATR stop buffer ~{_stop_buf_15:.2f} ({_stop_buf_pct:.1f}%); internal volatility ref only—output concrete stop-loss price in plain language"
                     if _atr_pct > 0
-                    else f"1.5x ATR stop buffer ~{_stop_buf_15:.2f}"
+                    else f"1.5x ATR stop buffer ~{_stop_buf_15:.2f}; internal volatility ref only—output concrete stop-loss price"
                 )
                 _extra_trend_rows_en.append(f"| ATR(14) Volatility | {_atr_en_val} | {_atr_en_note} |")
                 _atr_zh_val = f"{_atr_14:.2f}（占比 {_atr_pct:.2f}%）" if _atr_pct > 0 else f"{_atr_14:.2f}"
                 _atr_zh_note = (
-                    f"1.5×ATR 止损缓冲约 {_stop_buf_15:.2f}（{_stop_buf_pct:.1f}%），止损距离须参考真实波动率"
+                    f"1.5×ATR 止损缓冲约 {_stop_buf_15:.2f}（{_stop_buf_pct:.1f}%），仅供内部测算止损距离，报告正文请直接写出具体止损价位并用白话说明"
                     if _atr_pct > 0
-                    else f"1.5×ATR 止损缓冲约 {_stop_buf_15:.2f}"
+                    else f"1.5×ATR 止损缓冲约 {_stop_buf_15:.2f}，仅供内部测算止损距离，报告正文请直接写出具体止损价位"
                 )
                 _extra_trend_rows_zh.append(f"| ATR(14) 波动率 | {_atr_zh_val} | {_atr_zh_note} |")
             _extra_rows_en_block = ("\n" + "\n".join(_extra_trend_rows_en)) if _extra_trend_rows_en else ""
@@ -6496,7 +6511,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 |------|------|------|
 {lt_table}
 
-> Context note: Combine 52-week range position, 200DMA stance, weekly/daily multi-timeframe resonance, and relative strength (RS Alpha) to distinguish with-trend pullbacks from counter-trend bounces, and size stop-loss buffers using ATR(14) above.
+> Context note: Combine 52-week range position, 200DMA stance, weekly/daily multi-timeframe resonance, and relative strength (RS Alpha) to distinguish with-trend pullbacks from counter-trend bounces. Use ATR(14) above strictly as an internal volatility reference to size stop-loss distance, and always write explicit concrete stop-loss prices in plain language inside user-facing advice (`position_advice` / `risk_control` / `stop_loss` / `one_sentence`) instead of vague jargon like "follow ATR dynamic stop-loss" without an exact price.
 """
                 else:
                     prompt += f"""
@@ -6505,7 +6520,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 |------|------|------|
 {lt_table}
 
-> 综合参考：请结合 52 周位阶、年线（MA200）、周日多周期共振与相对大盘强弱（RS Alpha），明确区分“周线多头回档（中长线分批机会）”与“周线空头反弹（防诱多）”，并参考上方 ATR(14) 设定合理的动态止损幅度（避免止损过窄被正常波动洗出）。
+> 综合参考：请结合 52 周位阶、年线（MA200）、周日多周期共振与相对大盘强弱（RS Alpha），明确区分“周线多头回档（中长线分批机会）”与“周线空头反弹（防诱多）”。上方 ATR(14) 仅供内部测算止损距离参考；在操作建议（空仓者/持仓者/风控策略/止损位/一句话结论）中必须直接写出明确的具体止损价格（例如“跌破 19.20 元止损”），禁止只写“严格执行 ATR 动态止损”“ATR 波动防线”等专业术语而不给具体价位，原因说明尽量用通俗白话（如“留出约 X% 日常波动缓冲，避免正常震荡洗出”）。
 """
 
         # 添加昨日对比数据

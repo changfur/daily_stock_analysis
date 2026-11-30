@@ -19,7 +19,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List, Dict, Any, Optional, Tuple, TYPE_CHECKING
 from enum import Enum
 
@@ -2422,7 +2422,16 @@ class NotificationService(
             if not isinstance(item, dict):
                 continue
             raw_time = str(item.get("created_at") or "").strip()
-            ts = raw_time[:16] if raw_time else "N/A"
+            ts = "N/A"
+            if raw_time:
+                try:
+                    from zoneinfo import ZoneInfo
+                    parsed_dt = datetime.fromisoformat(raw_time.replace("Z", "+00:00"))
+                    if parsed_dt.tzinfo is None:
+                        parsed_dt = parsed_dt.replace(tzinfo=timezone.utc)
+                    ts = parsed_dt.astimezone(ZoneInfo("Asia/Taipei")).strftime("%Y-%m-%d %H:%M")
+                except Exception:
+                    ts = raw_time.replace("T", " ")[:16]
             prev_score = item.get("sentiment_score")
             if prev_score is not None:
                 score_str = str(prev_score)

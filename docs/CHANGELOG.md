@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [改进] 单轮多策略（`ANALYSIS_STRATEGIES`）将 `strategy_synthesis` 字段直接内嵌至主 `dashboard` JSON 模板并统一使用标准 `consensus_level` 枚举（`high|medium|low|insufficient`），同时在 `localize_consensus_level` 兼容映射 `strong/moderate/weak/conflicting`，避免回退轻量模型漏出多策略块或打印未翻译英文。
+- [改进] 报告历史信号对比（`NotificationService._append_history_comparison`）将 UTC/ISO 时间戳统一转为台北时间（`Asia/Taipei`）`YYYY-MM-DD HH:MM` 格式；同时在分析 Prompt 明确要求 `ATR(14)` 仅作内部波动缓冲参考，用户可见的操作建议与止损策略须直接给出具体止损价位并用白话说明，避免输出未解释的「ATR 动态止损」术语。
 - [新功能] 新增「周线 + 日线多周期共振」（`data_provider/weekly_trend.py`）：计算周线 MA5/MA10/MA20、周线 MACD(12,26,9)、周线 Wilder RSI(14) 及周日共振分类（如「周线多头+日线回档（顺大势分批观察）」与「周线空头+日线反弹（防死猫跳）」），注入中英文分析 Prompt（不足 10 周的次新股自动静默跳过）。
 - [新功能] 新增单轮多策略配置 `ANALYSIS_STRATEGIES`（默认留空；GitHub Actions 每日分析默认启用中长线三策略 `growth_quality,expectation_repricing,bull_trend`）：在不切换至多轮 Agent 模式的前提下保持每股仅 1 次 LLM 调用、完整保留所有台美股数据块，并在单次响应中输出结构化 `dashboard.strategy_synthesis` 多策略综合与分歧供报告渲染及后续按策略回测。
 - [修复] 修正美股/港股/日韩股在行情快照成交额与 Prompt 市值中的币别单位（`GeminiAnalyzer._format_amount` 改按市场代码显示 `亿美元` / `亿港元` / `亿日元`，不再一律显示 `亿元`）。

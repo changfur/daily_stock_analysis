@@ -158,10 +158,14 @@ _STRATEGY_SIGNAL_TRANSLATIONS = {
 
 _CONSENSUS_LEVEL_CANONICAL_MAP = {
     "high": "high",
+    "strong": "high",
     "高": "high",
     "medium": "medium",
+    "moderate": "medium",
     "中": "medium",
     "low": "low",
+    "weak": "low",
+    "conflicting": "low",
     "低": "low",
     "insufficient": "insufficient",
     "证据不足": "insufficient",

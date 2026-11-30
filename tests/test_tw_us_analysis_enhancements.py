@@ -1253,11 +1253,17 @@ class TestAnalyticalQualityUpgrades(unittest.TestCase):
             "history_by_code": {
                 "2454.TW": [
                     {
+                        "created_at": "2026-11-29T10:12:00",
+                        "sentiment_score": 55,
+                        "operation_advice": "观望",
+                        "trend_prediction": "震荡",
+                    },
+                    {
                         "created_at": "2026-11-28 12:12:41",
                         "sentiment_score": 60,
                         "operation_advice": "持有",
                         "trend_prediction": "震荡",
-                    }
+                    },
                 ]
             }
         }
@@ -1265,8 +1271,11 @@ class TestAnalyticalQualityUpgrades(unittest.TestCase):
             report = svc.generate_dashboard_report([res], report_date="2026-11-29")
 
         self.assertIn("### 📜 历史信号对比", report)
-        self.assertIn("2026-11-28 12:12", report)
-        self.assertIn("60（本次 52，-8）", report)
+        self.assertIn("2026-11-29 18:12", report)
+        self.assertIn("2026-11-28 20:12", report)
+        self.assertNotIn("2026-11-29T10:12", report)
+        self.assertIn("55（本次 52，-3）", report)
+        self.assertIn("| 2026-11-28 20:12 | 60 |", report)
         self.assertNotIn("### 💵 股东回报", report)
 
     def test_us_market_review_includes_policy_queries_and_round_robin_dedup(self):
@@ -1409,10 +1418,12 @@ class TestAnalyticalQualityUpgrades(unittest.TestCase):
         self.assertEqual(re.findall(r"[\u4e00-\u9fff]", en_prompt), [])
 
     def test_single_pass_analysis_strategies_inject_all_three_without_agent_mode(self):
+        import re
         from types import SimpleNamespace
         from src.analyzer import GeminiAnalyzer
         from src.notification import NotificationService
         from src.analyzer import AnalysisResult
+        from src.report_language import localize_consensus_level
 
         analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
         analyzer._config_override = SimpleNamespace(
@@ -1427,10 +1438,71 @@ class TestAnalyticalQualityUpgrades(unittest.TestCase):
         self.assertIn("多策略综合输出要求（单轮评估）", sys_zh)
         self.assertIn("strategy_synthesis", sys_zh)
         self.assertIn("growth_quality, expectation_repricing, bull_trend", sys_zh)
+        self.assertIn('"strongest_bearish_signal": "最强看空信号名称"\n        },\n\n        "strategy_synthesis": {', sys_zh)
+        self.assertIn('"consensus_level": "high|medium|low|insufficient"', sys_zh)
+        self.assertNotIn("strong|moderate|weak|conflicting", sys_zh)
+        self.assertIn("禁止只写“执行 ATR 动态止损”", sys_zh)
 
         sys_en = analyzer._get_analysis_system_prompt("en", "NVDA")
         self.assertIn("Multi-Strategy Synthesis Output Requirement (Single-Pass)", sys_en)
         self.assertIn("strategy_synthesis", sys_en)
+        self.assertIn(
+            '"strongest_bearish_signal": "Name of the strongest bearish signal"\n        },\n\n        "strategy_synthesis": {',
+            sys_en,
+        )
+        self.assertIn('"consensus_level": "high|medium|low|insufficient"', sys_en)
+        self.assertNotIn("strong|moderate|weak|conflicting", sys_en)
+        self.assertIn("ATR dynamic stop-loss", sys_en)
+
+        # Consensus level localization maps legacy/alias values cleanly
+        self.assertEqual(localize_consensus_level("strong", "zh"), "高")
+        self.assertEqual(localize_consensus_level("moderate", "zh"), "中")
+        self.assertEqual(localize_consensus_level("weak", "zh"), "低")
+        self.assertEqual(localize_consensus_level("conflicting", "zh"), "低")
+        self.assertEqual(localize_consensus_level("moderate", "en"), "Medium")
+        self.assertEqual(localize_consensus_level("conflicting", "en"), "Low")
+
+        # Verify plain-language concrete-price ATR rule in both zh and en prompts (zero CJK in en)
+        ctx = {
+            "code": "2409.TW",
+            "stock_name": "AUO",
+            "date": "2026-11-30",
+            "today": {"open": 19.5, "high": 20.0, "low": 19.4, "close": 19.9, "volume": 100_000_000},
+            "trend_analysis": {
+                "trend_status": "Bullish",
+                "ma_alignment": "MA5>MA10>MA20",
+                "trend_strength": 70,
+                "bias_ma5": 1.2,
+                "bias_ma10": 2.5,
+                "volume_status": "High",
+                "volume_trend": "",
+                "buy_signal": "Buy",
+                "signal_score": 70,
+                "signal_reasons": [],
+                "risk_factors": [],
+                "atr_14": 0.6,
+                "atr_pct": 3.0,
+            },
+            "fundamental_context": {
+                "earnings": {
+                    "data": {
+                        "long_term_position": {
+                            "week52_high": 22.0,
+                            "week52_low": 15.0,
+                            "drawdown_from_52w_high_pct": -9.5,
+                            "position_in_52w_range_pct": 70.0,
+                        }
+                    }
+                }
+            },
+        }
+        zh_prompt = analyzer._format_prompt(ctx, "AUO", report_language="zh")
+        self.assertIn("1.5×ATR 止损缓冲约 0.90", zh_prompt)
+        self.assertIn("禁止只写“严格执行 ATR 动态止损”", zh_prompt)
+        en_prompt = analyzer._format_prompt(ctx, "AUO", report_language="en")
+        self.assertIn("1.5x ATR stop buffer ~0.90", en_prompt)
+        self.assertIn("internal volatility reference", en_prompt)
+        self.assertEqual(re.findall(r"[\u4e00-\u9fff]", en_prompt), [])
 
         # Verify NotificationService renders the single-pass strategy_synthesis block cleanly
         svc = object.__new__(NotificationService)
@@ -1476,6 +1548,8 @@ class TestAnalyticalQualityUpgrades(unittest.TestCase):
         self.assertIn("### 🧩 多策略综合", report)
         self.assertIn("成长质量", report)
         self.assertIn("预期重估", report)
+        self.assertIn("共识度: 低", report)
+        self.assertNotIn("conflicting", report)
 
 
 if __name__ == "__main__":
