@@ -1549,6 +1549,161 @@ class TestAnalyticalQualityUpgrades(unittest.TestCase):
         self.assertIn("共识度: 低", report)
         self.assertNotIn("conflicting", report)
 
+    def test_offshore_buy_skips_cn_capital_flow_downgrade_and_formats_price_and_skill_alias(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from src.analyzer import AnalysisResult, GeminiAnalyzer, stabilize_decision_with_structure
+        from src.notification import NotificationService
+        from src.report_language import localize_strategy_skill
+
+        # 1. US & TW buy calls with capital_flow=not_supported must NOT be capped at 59 / overwritten
+        for code, name, price in [("GOOG", "Alphabet Inc.", 291.78), ("2330.TW", "台積電", 2180.0)]:
+            res = AnalysisResult(
+                code=code,
+                name=name,
+                sentiment_score=74,
+                trend_prediction="看多",
+                operation_advice="买入",
+                decision_type="buy",
+                report_language="zh",
+                current_price=price,
+                dashboard={
+                    "core_conclusion": {
+                        "one_sentence": "回踩支撑分批买入",
+                        "signal_type": "🟢买入信号",
+                        "position_advice": {
+                            "no_position": "回踩282美元建仓",
+                            "has_position": "跌破273.5美元止损",
+                        },
+                    },
+                    "data_perspective": {
+                        "price_position": {
+                            "current_price": price,
+                            "support_level": price * 0.96,
+                            "resistance_level": price * 1.06,
+                        }
+                    },
+                },
+            )
+            stabilize_decision_with_structure(
+                res,
+                SimpleNamespace(support_levels=[price * 0.96], resistance_levels=[price * 1.06]),
+                {"capital_flow": {"status": "not_supported", "data": {}}},
+            )
+            self.assertEqual(res.decision_type, "buy")
+            self.assertEqual(res.operation_advice, "买入")
+            self.assertEqual(res.sentiment_score, 74)
+            self.assertEqual(res.dashboard["core_conclusion"]["one_sentence"], "回踩支撑分批买入")
+            self.assertEqual(res.dashboard["core_conclusion"]["position_advice"]["has_position"], "跌破273.5美元止损")
+            self.assertFalse(res.dashboard["decision_stability"]["applied"])
+
+        # 2. A-share buy call with not_supported keeps existing guardrail behavior
+        cn_res = AnalysisResult(
+            code="002812",
+            name="恩捷股份",
+            sentiment_score=68,
+            trend_prediction="看多",
+            operation_advice="买入",
+            decision_type="buy",
+            report_language="zh",
+            current_price=32.0,
+            dashboard={"core_conclusion": {"one_sentence": "原始结论"}},
+        )
+        stabilize_decision_with_structure(
+            cn_res,
+            SimpleNamespace(support_levels=[30.0], resistance_levels=[34.0]),
+            {"capital_flow": {"status": "not_supported", "data": {}}},
+        )
+        self.assertEqual(cn_res.decision_type, "hold")
+        self.assertLessEqual(cn_res.sentiment_score, 59)
+
+        # 3. Skill alias translation for default_bull_trend
+        self.assertEqual(localize_strategy_skill("default_bull_trend", "zh"), "默认多头趋势")
+        self.assertEqual(localize_strategy_skill("default_bull_trend", "en"), "Bull Trend")
+
+        # 4. Data perspective float rounding in dashboard report
+        svc = object.__new__(NotificationService)
+        svc._report_summary_only = False
+        svc._history_compare_cache = {}
+        svc._config = None
+        svc._report_show_llm_model = False
+        spcx_res = AnalysisResult(
+            code="SPCX",
+            name="Space Exploration Technologies",
+            sentiment_score=50,
+            trend_prediction="震荡",
+            operation_advice="观望",
+            decision_type="hold",
+            dashboard={
+                "core_conclusion": {"one_sentence": "观望", "signal_type": "🟡持有观望"},
+                "data_perspective": {
+                    "price_position": {
+                        "current_price": 137.9199981689453,
+                        "ma5": 131.62,
+                        "ma10": "134.691234",
+                        "ma20": 136.12,
+                        "bias_ma5": 4.78,
+                        "bias_status": "警戒",
+                        "support_level": 130.05,
+                        "resistance_level": 142.25,
+                    }
+                },
+                "intelligence": {"risk_alerts": []},
+                "battle_plan": {"sniper_points": {"stop_loss": "125美元"}},
+            },
+        )
+        rep = svc.generate_dashboard_report([spcx_res], report_date="2026-12-01")
+        self.assertIn("| 当前价 | 137.92 |", rep)
+        self.assertIn("| MA10 | 134.69 |", rep)
+        self.assertNotIn("137.9199981689453", rep)
+
+        # 5. GeminiAnalyzer.analyze passes bounded per-request timeout into _call_litellm
+        captured_cfg = {}
+        analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
+        analyzer._router = None
+        analyzer._litellm_available = True
+        analyzer._config_override = SimpleNamespace(
+            litellm_model="gemini/gemini-3.6-flash",
+            litellm_fallback_models=["gemini/gemini-3.5-flash-lite"],
+            llm_temperature=0.7,
+            per_stock_timeout_seconds=300,
+            report_language="zh",
+            report_integrity_enabled=False,
+            report_integrity_retry=0,
+            analysis_strategies=[],
+            agent_skills=[],
+            agent_skill_dir=None,
+            news_max_age_days=3,
+            news_strategy_profile="short",
+            generation_backend="litellm",
+            generation_fallback_backend="litellm",
+            gemini_request_delay=0,
+        )
+        analyzer._requested_skills = None
+        analyzer._skill_instructions_override = ""
+        analyzer._default_skill_policy_override = ""
+        analyzer._use_legacy_default_prompt_override = False
+
+        def _fake_call_litellm(_prompt, gen_cfg, **_kwargs):
+            captured_cfg.update(gen_cfg)
+            return (
+                '{"stock_name":"ANT","sentiment_score":50,"trend_prediction":"震荡","operation_advice":"观望",'
+                '"decision_type":"hold","action":"watch","confidence_level":"中","dashboard":{'
+                '"core_conclusion":{"one_sentence":"观望","signal_type":"🟡持有观望",'
+                '"position_advice":{"no_position":"观望","has_position":"持有"}},'
+                '"intelligence":{"risk_alerts":[]},'
+                '"battle_plan":{"sniper_points":{"stop_loss":"95美元"}}}}',
+                "gemini-3.5-flash-lite",
+                {},
+            )
+
+        with patch.object(analyzer, "_call_litellm", side_effect=_fake_call_litellm), patch.object(
+            analyzer, "_resolve_generation_backend_config", return_value=("litellm", "litellm")
+        ), patch("src.analyzer.time.sleep"):
+            analyzer.analyze({"code": "ANT", "stock_name": "Anthropic, PBC", "date": "2026-12-01", "today": {"close": 106.45}})
+
+        self.assertEqual(captured_cfg.get("timeout"), 90)
+
 
 if __name__ == "__main__":
     unittest.main()

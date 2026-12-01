@@ -1519,17 +1519,32 @@ class NotificationService(
                         ])
                     # 价格位置
                     if price_data:
+                        def _fmt_price_metric(val: Any) -> Any:
+                            if isinstance(val, bool):
+                                return val
+                            if isinstance(val, float):
+                                return f"{val:.2f}"
+                            if isinstance(val, str):
+                                s = val.strip()
+                                if "." in s and len(s.split(".", 1)[1]) > 2:
+                                    try:
+                                        return f"{float(s):.2f}"
+                                    except ValueError:
+                                        return s
+                                return s or "N/A"
+                            return val if val is not None else "N/A"
+
                         bias_status = price_data.get('bias_status', 'N/A')
                         report_lines.extend([
                             f"| {labels['price_metrics_label']} | {labels['current_price_label']} |",
                             "|---------|------|",
-                            f"| {labels['current_price_label']} | {price_data.get('current_price', 'N/A')} |",
-                            f"| {labels['ma5_label']} | {price_data.get('ma5', 'N/A')} |",
-                            f"| {labels['ma10_label']} | {price_data.get('ma10', 'N/A')} |",
-                            f"| {labels['ma20_label']} | {price_data.get('ma20', 'N/A')} |",
-                            f"| {labels['bias_ma5_label']} | {price_data.get('bias_ma5', 'N/A')}% {bias_status} |",
-                            f"| {labels['support_level_label']} | {price_data.get('support_level', 'N/A')} |",
-                            f"| {labels['resistance_level_label']} | {price_data.get('resistance_level', 'N/A')} |",
+                            f"| {labels['current_price_label']} | {_fmt_price_metric(price_data.get('current_price', 'N/A'))} |",
+                            f"| {labels['ma5_label']} | {_fmt_price_metric(price_data.get('ma5', 'N/A'))} |",
+                            f"| {labels['ma10_label']} | {_fmt_price_metric(price_data.get('ma10', 'N/A'))} |",
+                            f"| {labels['ma20_label']} | {_fmt_price_metric(price_data.get('ma20', 'N/A'))} |",
+                            f"| {labels['bias_ma5_label']} | {_fmt_price_metric(price_data.get('bias_ma5', 'N/A'))}% {bias_status} |",
+                            f"| {labels['support_level_label']} | {_fmt_price_metric(price_data.get('support_level', 'N/A'))} |",
+                            f"| {labels['resistance_level_label']} | {_fmt_price_metric(price_data.get('resistance_level', 'N/A'))} |",
                             "",
                         ])
                     # 量能分析

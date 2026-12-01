@@ -201,6 +201,8 @@ _CONFLICT_SEVERITY_TRANSLATIONS = {
 _STRATEGY_SKILL_CANONICAL_MAP = {
     "bull trend": "bull_trend",
     "bull_trend": "bull_trend",
+    "default bull trend": "bull_trend",
+    "default_bull_trend": "bull_trend",
     "默认多头趋势": "bull_trend",
     "hot theme": "hot_theme",
     "hot_theme": "hot_theme",

@@ -1556,7 +1556,14 @@ def stabilize_decision_with_structure(
         flow_bias, flow_reason = _capital_flow_bias_with_status(fundamental_context)
         if flow_bias == "unavailable":
             if isinstance(fundamental_context, dict) and "capital_flow" in fundamental_context:
-                if decision_type == "buy" or advice_decision_type == "buy":
+                stock_market = detect_market(str(getattr(result, "code", "") or ""))
+                normalized_flow_reason = str(flow_reason or "").strip().lower().replace("-", " ").replace("_", " ")
+                is_offshore_unsupported = (
+                    bool(stock_market)
+                    and stock_market != "cn"
+                    and ("not supported" in normalized_flow_reason or "unsupported" in normalized_flow_reason)
+                )
+                if not is_offshore_unsupported and (decision_type == "buy" or advice_decision_type == "buy"):
                     _downgrade_buy_without_capital_flow(
                         result,
                         language,
@@ -4993,10 +5000,17 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             if backend_id not in LOCAL_CLI_GENERATION_BACKEND_IDS:
                 logger.debug(f"=== Full Prompt ({len(prompt)} chars) ===\n{prompt}\n=== End Prompt ===")
 
-            # 设置生成配置
+            # 设置生成配置（单次请求超时封顶 90s，防止主模型无声卡死耗尽 300s 单股预算而来不及切备援模型）
+            per_stock_budget = getattr(config, "per_stock_timeout_seconds", 300)
+            try:
+                per_stock_budget_int = int(per_stock_budget) if per_stock_budget else 300
+            except (TypeError, ValueError):
+                per_stock_budget_int = 300
+            llm_request_timeout = max(30, min(90, per_stock_budget_int // 3))
             generation_config = {
                 "temperature": config.llm_temperature,
                 "max_output_tokens": 8192,
+                "timeout": llm_request_timeout,
             }
 
             logger.info(f"[LLM Call] Calling {model_name}...")

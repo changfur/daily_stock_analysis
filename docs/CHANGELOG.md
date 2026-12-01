@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [修复] 修正非 A 股标的（美股/台股/港日韩股）在 `capital_flow` 为结构性 `not_supported` 时仍触发 A 股资金流降级护栏的问题（`stabilize_decision_with_structure`）：避免美股/台股「买入」结论被永久压回 59 分「持有观察」并覆盖操作建议，同时完整保留 A 股资金流缺失护栏。
+- [修复] `GeminiAnalyzer.analyze` 为单次 LiteLLM 请求设置基于 `per_stock_timeout_seconds` 派生的有界超时（默认 90 秒），避免主模型串流无声卡死拖满 300 秒单股上限而来不及切换备援模型；同步补齐 `default_bull_trend` 策略名中文化映射并将数据透视浮点价格格式化为 2 位小数。
 - [chore] 移除 `00-daily-analysis.yml` 內建 `on.schedule` 觸發（僅保留 `workflow_dispatch` 搭配 `market_scope`），改由外部排程器（Google Apps Script）準時觸發，避免 Fork 倉庫 GitHub 排程靜默漏跑或延遲重複推送。
 - [改进] 单轮多策略（`ANALYSIS_STRATEGIES`）将 `strategy_synthesis` 字段直接内嵌至主 `dashboard` JSON 模板并统一使用标准 `consensus_level` 枚举（`high|medium|low|insufficient`），同时在 `localize_consensus_level` 兼容映射 `strong/moderate/weak/conflicting`，避免回退轻量模型漏出多策略块或打印未翻译英文。
 - [改进] 报告历史信号对比（`NotificationService._append_history_comparison`）将 UTC/ISO 时间戳统一转为台北时间（`Asia/Taipei`）`YYYY-MM-DD HH:MM` 格式；同时在分析 Prompt 明确要求 `ATR(14)` 仅作内部波动缓冲参考，用户可见的操作建议与止损策略须直接给出具体止损价位并用白话说明，避免输出未解释的「ATR 动态止损」术语。
