@@ -1704,6 +1704,26 @@ class TestAnalyticalQualityUpgrades(unittest.TestCase):
 
         self.assertEqual(captured_cfg.get("timeout"), 90)
 
+        # 6. YfinanceFetcher._fetch_raw_data advances inclusive end_date by +1 day for yf.download exclusive end
+        import pandas as pd
+        from data_provider.yfinance_fetcher import YfinanceFetcher
+
+        captured_yf = {}
+
+        def _fake_download(**kwargs):
+            captured_yf.update(kwargs)
+            return pd.DataFrame(
+                {"Open": [2270.0], "High": [2335.0], "Low": [2270.0], "Close": [2280.0], "Volume": [39590500]},
+                index=pd.to_datetime(["2026-12-01"]),
+            )
+
+        with patch("yfinance.download", side_effect=_fake_download):
+            df_raw = YfinanceFetcher()._fetch_raw_data("2330.TW", "2026-11-01", "2026-12-01")
+        self.assertEqual(captured_yf.get("tickers"), "2330.TW")
+        self.assertEqual(captured_yf.get("start"), "2026-11-01")
+        self.assertEqual(captured_yf.get("end"), "2026-12-02")
+        self.assertEqual(len(df_raw), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

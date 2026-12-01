@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [修复] 修正 `YfinanceFetcher._fetch_raw_data` 将含边界的 `end_date` 直接传入 `yf.download(end=...)`（`yfinance` 为右开区间）导致台股 `16:05` 与美股 `06:35` 盘后漏抓当日已定稿日线、误标 `technical: partial` 与成交额显示 `N/A` 的问题（自动将 `end` 后移 1 天）。
 - [修复] 修正非 A 股标的（美股/台股/港日韩股）在 `capital_flow` 为结构性 `not_supported` 时仍触发 A 股资金流降级护栏的问题（`stabilize_decision_with_structure`）：避免美股/台股「买入」结论被永久压回 59 分「持有观察」并覆盖操作建议，同时完整保留 A 股资金流缺失护栏。
 - [修复] `GeminiAnalyzer.analyze` 为单次 LiteLLM 请求设置基于 `per_stock_timeout_seconds` 派生的有界超时（默认 90 秒），避免主模型串流无声卡死拖满 300 秒单股上限而来不及切换备援模型；同步补齐 `default_bull_trend` 策略名中文化映射并将数据透视浮点价格格式化为 2 位小数。
 - [chore] 移除 `00-daily-analysis.yml` 內建 `on.schedule` 觸發（僅保留 `workflow_dispatch` 搭配 `market_scope`），改由外部排程器（Google Apps Script）準時觸發，避免 Fork 倉庫 GitHub 排程靜默漏跑或延遲重複推送。

@@ -20,7 +20,7 @@ import logging
 import math
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from io import StringIO
 from typing import Optional, List, Dict, Any
 from urllib.error import HTTPError, URLError
@@ -290,14 +290,26 @@ class YfinanceFetcher(BaseFetcher):
         # 转换代码格式
         yf_code = self._convert_stock_code(stock_code)
 
-        logger.debug(f"Calling yfinance.download({yf_code}, {start_date}, {end_date})")
+        # yfinance.download() treats `end` as exclusive ([start, end)), whereas BaseFetcher.get_daily_data()
+        # passes an inclusive `end_date` (e.g. today after market close). Advance by 1 day so today's
+        # finalized daily bar is included without falling back to intraday_realtime_overlay (technical: partial).
+        yf_end_date = end_date
+        if isinstance(end_date, str) and end_date.strip():
+            try:
+                yf_end_date = (datetime.strptime(end_date.strip()[:10], "%Y-%m-%d") + timedelta(days=1)).strftime(
+                    "%Y-%m-%d"
+                )
+            except ValueError:
+                yf_end_date = end_date
+
+        logger.debug(f"Calling yfinance.download({yf_code}, {start_date}, {yf_end_date})")
 
         try:
             # 使用 yfinance 下载数据
             df = yf.download(
                 tickers=yf_code,
                 start=start_date,
-                end=end_date,
+                end=yf_end_date,
                 progress=False,  # 禁止进度条
                 auto_adjust=True,  # 自动调整价格（复权）
                 multi_level_index=True
