@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [新功能] 新增可选个人持仓成本配置 `MY_HOLDINGS`（格式 `代码:均价` 或 `代码:均价:股数`，逗号分隔，默认留空不启用）：自动计算未实现损益并在报告核心结论展示「我的持仓」，同时注入中英文分析 Prompt 引导 AI 针对真实成本给出具体移动停利或止损建议（未列标的视为纯观察名单）。
+- [新功能] 打通单轮多策略 `dashboard.strategy_synthesis` 自动写入 `skill_opinion_samples` 样本表，并在每次批量分析结束后自动对本地 SQLite 历史日线结算到期 `skill_opinion_outcomes` 与 `decision_signal_outcomes`（零网络请求、fail-open）；每周五日报底部自动汇总「策略胜率追踪（周五复盘）」（5d / 10d 方向命中率与样本状态）。
+- [新功能] `YfinanceFundamentalAdapter` 零额外请求提炼近 4 季营收走势（加速/稳健/放缓/回落）、毛利率扩张/压缩趋势与自由现金流（FCF）连季为正次数，并 fail-open 接入非 ETF 标的的近 4 季 EPS 超预期纪录（Beat/Miss）与近 30 日分析师 EPS 预估上修/下修方向，双语注入分析 Prompt。
+- [改进] 决策仪表盘报告顶部新增「🔔 今日重点异动」15 秒导读区（仅在信号切换、评分跳动 ≥±10 分、财报/除息倒数 ≤5 天、股价进入理想买点/逼近止损或持仓大幅盈亏时渲染）；同时为 `GoogleNewsRSSSearchProvider` 增加跨线程全局节流（0.55s）与 HTTP 429 单次退避重试，降低批量美股搜索限速风险。
 - [修复] 修正 `YfinanceFetcher._fetch_raw_data` 将含边界的 `end_date` 直接传入 `yf.download(end=...)`（`yfinance` 为右开区间）导致台股 `16:05` 与美股 `06:35` 盘后漏抓当日已定稿日线、误标 `technical: partial` 与成交额显示 `N/A` 的问题（自动将 `end` 后移 1 天）。
 - [修复] 修正非 A 股标的（美股/台股/港日韩股）在 `capital_flow` 为结构性 `not_supported` 时仍触发 A 股资金流降级护栏的问题（`stabilize_decision_with_structure`）：避免美股/台股「买入」结论被永久压回 59 分「持有观察」并覆盖操作建议，同时完整保留 A 股资金流缺失护栏。
 - [修复] `GeminiAnalyzer.analyze` 为单次 LiteLLM 请求设置基于 `per_stock_timeout_seconds` 派生的有界超时（默认 90 秒），避免主模型串流无声卡死拖满 300 秒单股上限而来不及切换备援模型；同步补齐 `default_bull_trend` 策略名中文化映射并将数据透视浮点价格格式化为 2 位小数。

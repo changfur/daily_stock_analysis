@@ -283,6 +283,223 @@ class YfinanceFundamentalAdapter:
             result.setdefault("earnings", {})["financial_report"] = financial_report
             result["source_chain"].append("earnings.financial_report:yfinance")
 
+        # ---------------- quarterly 4Q trend & free cash flow (zero extra HTTP calls) ----------------
+        try:
+            _gross_keys = ("Gross Profit", "GrossProfit")
+            _op_inc_keys = ("Operating Income", "OperatingIncome", "EBIT")
+            _fcf_keys = ("Free Cash Flow", "FreeCashFlow")
+            _capex_keys = ("Capital Expenditure", "Capital Expenditures", "Purchase Of PPE")
+
+            gp_row = _pick_row(income_df, _gross_keys) if income_df is not None and not income_df.empty else None
+            op_inc_row = _pick_row(income_df, _op_inc_keys) if income_df is not None and not income_df.empty else None
+            op_cf_row = _pick_row(cashflow_df, _CASHFLOW_OP_KEYS) if cashflow_df is not None and not cashflow_df.empty else None
+            fcf_row = _pick_row(cashflow_df, _fcf_keys) if cashflow_df is not None and not cashflow_df.empty else None
+            capex_row = _pick_row(cashflow_df, _capex_keys) if cashflow_df is not None and not cashflow_df.empty else None
+
+            def _series_by_iso_date(row: Optional[pd.Series]) -> Dict[str, float]:
+                out: Dict[str, float] = {}
+                if row is None or getattr(row, "empty", True):
+                    return out
+                for idx, val in row.items():
+                    fv = _safe_float(val)
+                    if fv is None:
+                        continue
+                    ts_val = pd.to_datetime(idx, errors="coerce")
+                    if pd.notna(ts_val):
+                        out[ts_val.date().isoformat()] = fv
+                return out
+
+            rev_map = _series_by_iso_date(revenue_row)
+            gp_map = _series_by_iso_date(gp_row)
+            op_inc_map = _series_by_iso_date(op_inc_row)
+            op_cf_map = _series_by_iso_date(op_cf_row)
+            fcf_map = _series_by_iso_date(fcf_row)
+            capex_map = _series_by_iso_date(capex_row)
+
+            all_q_dates = sorted(set(rev_map.keys()) | set(op_cf_map.keys()) | set(fcf_map.keys()))
+            recent_dates = all_q_dates[-4:]
+            quarters_list: List[Dict[str, Any]] = []
+            for qd in recent_dates:
+                rev_v = rev_map.get(qd)
+                gp_v = gp_map.get(qd)
+                op_v = op_inc_map.get(qd)
+                ocf_v = op_cf_map.get(qd)
+                fcf_v = fcf_map.get(qd)
+                if fcf_v is None and ocf_v is not None and qd in capex_map:
+                    # yfinance Capital Expenditure is typically negative; handle either sign safely
+                    capex_v = capex_map[qd]
+                    fcf_v = ocf_v + capex_v if capex_v <= 0 else ocf_v - capex_v
+                gm_pct = round(gp_v / rev_v * 100.0, 2) if (gp_v is not None and rev_v not in (None, 0)) else None
+                om_pct = round(op_v / rev_v * 100.0, 2) if (op_v is not None and rev_v not in (None, 0)) else None
+                q_item: Dict[str, Any] = {"period": qd}
+                if rev_v is not None:
+                    q_item["revenue"] = round(rev_v, 2)
+                if gm_pct is not None:
+                    q_item["gross_margin_pct"] = gm_pct
+                if om_pct is not None:
+                    q_item["operating_margin_pct"] = om_pct
+                if ocf_v is not None:
+                    q_item["operating_cash_flow"] = round(ocf_v, 2)
+                if fcf_v is not None:
+                    q_item["free_cash_flow"] = round(fcf_v, 2)
+                quarters_list.append(q_item)
+
+            if len(quarters_list) >= 2:
+                q_trend: Dict[str, Any] = {
+                    "currency": financial_currency,
+                    "quarters": quarters_list,
+                }
+                # Revenue trajectory (prefer YoY if >=5 quarters in rev_map, else QoQ sequence across recent 4Q)
+                rev_vals = [q["revenue"] for q in quarters_list if q.get("revenue") is not None]
+                if len(rev_vals) >= 3:
+                    qoq_changes = [
+                        round((rev_vals[i] - rev_vals[i - 1]) / abs(rev_vals[i - 1]) * 100.0, 2)
+                        for i in range(1, len(rev_vals))
+                        if rev_vals[i - 1] != 0
+                    ]
+                    if qoq_changes:
+                        q_trend["revenue_qoq_pct_series"] = qoq_changes
+                    if rev_vals[-1] > rev_vals[0]:
+                        if len(qoq_changes) >= 2 and qoq_changes[-1] > qoq_changes[-2] + 1.5 and qoq_changes[-1] > 0:
+                            q_trend["revenue_momentum"] = "accelerating"
+                        elif len(qoq_changes) >= 2 and qoq_changes[-1] < qoq_changes[-2] - 2.0:
+                            q_trend["revenue_momentum"] = "decelerating"
+                        else:
+                            q_trend["revenue_momentum"] = "steady_growth"
+                    else:
+                        q_trend["revenue_momentum"] = "contracting"
+
+                gm_vals = [q["gross_margin_pct"] for q in quarters_list if q.get("gross_margin_pct") is not None]
+                if len(gm_vals) >= 2:
+                    gm_delta = round(gm_vals[-1] - gm_vals[0], 2)
+                    q_trend["gross_margin_delta_pp"] = gm_delta
+                    if gm_delta >= 1.0:
+                        q_trend["gross_margin_trend"] = "expanding"
+                    elif gm_delta <= -1.0:
+                        q_trend["gross_margin_trend"] = "compressing"
+                    else:
+                        q_trend["gross_margin_trend"] = "stable"
+
+                fcf_vals = [q["free_cash_flow"] for q in quarters_list if q.get("free_cash_flow") is not None]
+                if fcf_vals:
+                    pos_cnt = sum(1 for v in fcf_vals if v > 0)
+                    q_trend["fcf_positive_quarters"] = pos_cnt
+                    q_trend["fcf_total_quarters"] = len(fcf_vals)
+                    q_trend["latest_free_cash_flow"] = fcf_vals[-1]
+
+                result.setdefault("earnings", {})["quarterly_trend"] = q_trend
+                result["source_chain"].append("earnings.quarterly_trend:yfinance")
+        except Exception as exc:
+            result["errors"].append(f"quarterly_trend:{type(exc).__name__}")
+
+        # ---------------- EPS surprise streak & analyst estimate revisions (non-ETF, fail-open) ----------------
+        quote_type = str(info.get("quoteType") or "").strip().upper()
+        if quote_type != "ETF":
+            try:
+                eh_df = getattr(ticker, "earnings_history", None)
+                if isinstance(eh_df, pd.DataFrame) and not eh_df.empty:
+                    eh_sorted = eh_df.sort_index().tail(4)
+                    surprise_rows: List[Dict[str, Any]] = []
+                    for idx, row_s in eh_sorted.iterrows():
+                        eps_est = _safe_float(row_s.get("epsEstimate"))
+                        eps_act = _safe_float(row_s.get("epsActual"))
+                        surp_pct = _safe_float(row_s.get("surprisePercent"))
+                        if surp_pct is not None and abs(surp_pct) <= 5.0:
+                            # yfinance typically returns surprisePercent as ratio (e.g. 0.085 = +8.5%)
+                            surp_pct = round(surp_pct * 100.0, 2)
+                        elif surp_pct is not None:
+                            surp_pct = round(surp_pct, 2)
+                        if eps_est is None and eps_act is None and surp_pct is None:
+                            continue
+                        ts_val = pd.to_datetime(idx, errors="coerce")
+                        period_str = ts_val.date().isoformat() if pd.notna(ts_val) else str(idx)
+                        item: Dict[str, Any] = {"period": period_str}
+                        if eps_est is not None:
+                            item["eps_estimate"] = round(eps_est, 4)
+                        if eps_act is not None:
+                            item["eps_actual"] = round(eps_act, 4)
+                        if surp_pct is not None:
+                            item["surprise_pct"] = surp_pct
+                        surprise_rows.append(item)
+                    if surprise_rows:
+                        beat_cnt = sum(
+                            1
+                            for r in surprise_rows
+                            if (r.get("surprise_pct") is not None and r["surprise_pct"] > 0)
+                            or (
+                                r.get("eps_actual") is not None
+                                and r.get("eps_estimate") is not None
+                                and r["eps_actual"] > r["eps_estimate"]
+                            )
+                        )
+                        miss_cnt = sum(
+                            1
+                            for r in surprise_rows
+                            if (r.get("surprise_pct") is not None and r["surprise_pct"] < 0)
+                            or (
+                                r.get("eps_actual") is not None
+                                and r.get("eps_estimate") is not None
+                                and r["eps_actual"] < r["eps_estimate"]
+                            )
+                        )
+                        valid_surps = [r["surprise_pct"] for r in surprise_rows if r.get("surprise_pct") is not None]
+                        surprise_payload: Dict[str, Any] = {
+                            "quarters": surprise_rows,
+                            "beat_count": beat_cnt,
+                            "miss_count": miss_cnt,
+                            "total_quarters": len(surprise_rows),
+                        }
+                        if valid_surps:
+                            surprise_payload["avg_surprise_pct"] = round(sum(valid_surps) / len(valid_surps), 2)
+                        result.setdefault("earnings", {})["earnings_surprise"] = surprise_payload
+                        result["source_chain"].append("earnings.earnings_surprise:yfinance")
+            except Exception as exc:
+                result["errors"].append(f"earnings_history:{type(exc).__name__}")
+
+            try:
+                rev_df = getattr(ticker, "eps_revisions", None)
+                if isinstance(rev_df, pd.DataFrame) and not rev_df.empty:
+                    rev_periods: Dict[str, Dict[str, int]] = {}
+                    total_up_30 = 0
+                    total_down_30 = 0
+                    for period_key in ("0q", "+1q", "0y", "+1y"):
+                        if period_key not in rev_df.index:
+                            continue
+                        row_r = rev_df.loc[period_key]
+                        up30 = _safe_float(row_r.get("upLast30days"))
+                        dn30 = _safe_float(row_r.get("downLast30days"))
+                        up7 = _safe_float(row_r.get("upLast7days"))
+                        dn7 = _safe_float(row_r.get("downLast7days"))
+                        if up30 is None and dn30 is None:
+                            continue
+                        up30_i = int(up30 or 0)
+                        dn30_i = int(dn30 or 0)
+                        entry = {"up_30d": up30_i, "down_30d": dn30_i}
+                        if up7 is not None or dn7 is not None:
+                            entry["up_7d"] = int(up7 or 0)
+                            entry["down_7d"] = int(dn7 or 0)
+                        rev_periods[period_key] = entry
+                        total_up_30 += up30_i
+                        total_down_30 += dn30_i
+                    if rev_periods:
+                        if total_up_30 > total_down_30 and total_up_30 >= 2:
+                            direction = "upward"
+                        elif total_down_30 > total_up_30 and total_down_30 >= 2:
+                            direction = "downward"
+                        elif total_up_30 == 0 and total_down_30 == 0:
+                            direction = "flat"
+                        else:
+                            direction = "mixed"
+                        result.setdefault("earnings", {})["eps_revisions"] = {
+                            "periods": rev_periods,
+                            "total_up_30d": total_up_30,
+                            "total_down_30d": total_down_30,
+                            "direction": direction,
+                        }
+                        result["source_chain"].append("earnings.eps_revisions:yfinance")
+            except Exception as exc:
+                result["errors"].append(f"eps_revisions:{type(exc).__name__}")
+
         # ---------------- dividend block ----------------
         events: List[Dict[str, Any]] = []
         as_of_date = datetime.now(timezone.utc).date()

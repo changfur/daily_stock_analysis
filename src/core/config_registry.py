@@ -4249,6 +4249,32 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         ],
         "warning_codes": [],
     },
+    "MY_HOLDINGS": {
+        "title": "Personal Holdings (Cost Basis)",
+        "description": "Optional lightweight holdings list with average cost (and optional shares) in CODE:AVG_COST or CODE:AVG_COST:SHARES format, comma-separated (e.g. 2330.TW:1850,NVDA:130). Leave empty to disable.",
+        "category": "base",
+        "data_type": "string",
+        "ui_control": "text",
+        "is_sensitive": False,
+        "is_required": False,
+        "is_editable": True,
+        "default_value": "",
+        "options": [],
+        "validation": {},
+        "display_order": 11,
+        "help_key": "settings.base.MY_HOLDINGS",
+        "examples": [
+            "MY_HOLDINGS=",
+            "MY_HOLDINGS=2330.TW:1850,NVDA:130,2618.TW:42:5000",
+        ],
+        "docs": [
+            {
+                "label": "完整指南：基础配置",
+                "href": "https://github.com/ZhuLinsen/daily_stock_analysis/blob/main/docs/full-guide.md#环境变量完整列表",
+            },
+        ],
+        "warning_codes": [],
+    },
     "AGENT_SKILL_DIR": {
         "title": "Agent Strategy Dir",
         "description": "Directory containing agent strategy-skill definition files (YAML or SKILL.md bundles).",

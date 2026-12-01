@@ -992,6 +992,43 @@ def setup_env(override: bool = False):
         )
 
 
+def parse_my_holdings(raw: Optional[str]) -> Dict[str, Dict[str, Any]]:
+    """Parse lightweight MY_HOLDINGS string (CODE:AVG_COST or CODE:AVG_COST:SHARES)."""
+    holdings: Dict[str, Dict[str, Any]] = {}
+    if not raw:
+        return holdings
+    normalized = str(raw).replace("\n", ",").replace(";", ",").replace("，", ",")
+    for token in normalized.split(","):
+        item = token.strip()
+        if not item or ":" not in item:
+            continue
+        parts = [p.strip() for p in item.split(":")]
+        if len(parts) < 2:
+            continue
+        code = parts[0].upper()
+        if not code:
+            continue
+        try:
+            avg_cost = float(parts[1])
+        except (TypeError, ValueError):
+            continue
+        if avg_cost <= 0 or avg_cost != avg_cost:
+            continue
+        shares: Optional[float] = None
+        if len(parts) >= 3 and parts[2]:
+            try:
+                parsed_shares = float(parts[2])
+                if parsed_shares > 0 and parsed_shares == parsed_shares:
+                    shares = parsed_shares
+            except (TypeError, ValueError):
+                shares = None
+        entry: Dict[str, Any] = {"avg_cost": round(avg_cost, 4)}
+        if shares is not None:
+            entry["shares"] = shares
+        holdings[code] = entry
+    return holdings
+
+
 @dataclass
 class Config:
     """
@@ -1147,6 +1184,7 @@ class Config:
     agent_max_steps: int = AGENT_MAX_STEPS_DEFAULT
     agent_skills: List[str] = field(default_factory=list)
     analysis_strategies: List[str] = field(default_factory=list)  # Single-pass multi-strategy skills (no Agent multi-turn calls)
+    my_holdings: Dict[str, Dict[str, Any]] = field(default_factory=dict)  # Optional personal holdings: {CODE: {"avg_cost": float, "shares": Optional[float]}}
     agent_skill_dir: Optional[str] = None
     agent_nl_routing: bool = False  # Enable natural language routing in bot dispatcher
     agent_arch: str = "single"     # Agent architecture: 'single' (legacy) or 'multi' (orchestrator)
@@ -2112,6 +2150,7 @@ class Config:
             ),
             agent_skills=[s.strip() for s in os.getenv('AGENT_SKILLS', '').split(',') if s.strip()],
             analysis_strategies=[s.strip() for s in os.getenv('ANALYSIS_STRATEGIES', '').split(',') if s.strip()],
+            my_holdings=parse_my_holdings(os.getenv('MY_HOLDINGS', '')),
             agent_skill_dir=os.getenv('AGENT_SKILL_DIR') or os.getenv('AGENT_STRATEGY_DIR'),
             agent_nl_routing=os.getenv('AGENT_NL_ROUTING', 'false').lower() == 'true',
             agent_arch=os.getenv('AGENT_ARCH', 'single').lower(),

@@ -32,6 +32,17 @@ const settingsHelpZhCN: SettingsHelpMap = {
       '修改后保存配置即可供后续任务读取。',
     ],
   },
+  'settings.base.MY_HOLDINGS': {
+    title: '个人持仓成本',
+    summary: '可选轻量持仓成本配置，让报告自动计算未实现损益，并让 AI 直接针对你的真实成本给出移动停利或止损建议。',
+    usage: '使用英文逗号分隔 代码:均价 或 代码:均价:股数（如 2330.TW:1850,NVDA:130,2618.TW:42:5000）；留空不启用。',
+    valueNotes: [
+      '配置后，未列入 MY_HOLDINGS 的自选股会被视为纯观察名单（空仓）。',
+      '留空则完全沿用默认通用建议，不影响既有流程。',
+    ],
+    impact: ['影响分析 Prompt 中的持仓上下文与报告核心结论中的持仓损益展示。'],
+    notes: ['股票代码不区分大小写，建议与 STOCK_LIST 中的写法保持一致。'],
+  },
   'settings.ai_model.GENERATION_BACKEND': {
     title: '分析生成方式',
     showFieldKey: false,
@@ -1382,6 +1393,17 @@ const settingsHelpEnUS: SettingsHelpMap = {
     ],
     impact: ['Affects analysis scope, notification content, and saved history reports.'],
     notes: ['Saved STOCK_LIST values are written with English commas.', 'Save the setting before later tasks can read it.'],
+  },
+  'settings.base.MY_HOLDINGS': {
+    title: 'Personal Holdings (Cost Basis)',
+    summary: 'Optional lightweight holdings list with average cost (and optional shares) so reports compute unrealized P/L and tailor position advice to your actual cost basis.',
+    usage: 'Use comma-separated CODE:AVG_COST or CODE:AVG_COST:SHARES entries (e.g. 2330.TW:1850,NVDA:130,2618.TW:42:5000). Leave empty to disable.',
+    valueNotes: [
+      'Unlisted stocks in STOCK_LIST are treated as watchlist items (not currently held).',
+      'Leave empty to keep default generic position advice without changing any behavior.',
+    ],
+    impact: ['Injects personal cost basis and unrealized P/L into analysis prompts and report dashboards.'],
+    notes: ['Codes are matched case-insensitively against STOCK_LIST.'],
   },
   'settings.ai_model.GENERATION_BACKEND': {
     title: 'Analysis Generation Method',

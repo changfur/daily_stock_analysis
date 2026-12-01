@@ -1314,6 +1314,11 @@ class StockAnalysisPipeline:
 
             if result:
                 self._append_daily_data_source(result, context, analysis_target)
+                uh_ctx = enhanced_context.get("user_holding") if isinstance(enhanced_context, dict) else None
+                if isinstance(uh_ctx, dict) and uh_ctx.get("is_held"):
+                    if not isinstance(result.dashboard, dict):
+                        result.dashboard = {}
+                    result.dashboard["user_holding"] = dict(uh_ctx)
 
             # Step 8: 保存分析历史记录
             if result and result.success and _is_current_stock_cancelled():
@@ -1357,6 +1362,14 @@ class StockAnalysisPipeline:
                         ),
                     )
                     if valid_saved_history_id and not _is_current_stock_cancelled():
+                        self._persist_single_pass_strategy_samples_after_history_save(
+                            result=result,
+                            analysis_history_id=saved_history_id,
+                            stock_code=code,
+                            analysis_context_pack_overview=analysis_context_pack_overview,
+                        )
+                        if _is_current_stock_cancelled():
+                            return None
                         self._extract_decision_signal_after_history_save(
                             result=result,
                             query_id=query_id,
@@ -1439,6 +1452,21 @@ class StockAnalysisPipeline:
             enhanced["relative_strength"] = dict(relative_strength)
         if isinstance(weekly_trend, dict) and weekly_trend:
             enhanced["weekly_trend"] = dict(weekly_trend)
+
+        spot_px = None
+        if realtime_quote is not None and getattr(realtime_quote, "price", None):
+            try:
+                spot_px = float(realtime_quote.price)
+            except (TypeError, ValueError):
+                spot_px = None
+        if spot_px is None and isinstance(context.get("today"), dict) and context["today"].get("close") is not None:
+            try:
+                spot_px = float(context["today"]["close"])
+            except (TypeError, ValueError):
+                spot_px = None
+        user_holding_ctx = self._build_user_holding_context(str(context.get("code") or ""), spot_px)
+        if user_holding_ctx is not None:
+            enhanced["user_holding"] = user_holding_ctx
 
         # 将运行时搜索窗口透传给 analyzer，避免与全局配置重新读取产生窗口不一致
         enhanced['news_window_days'] = getattr(self.search_service, "news_window_days", 3)
@@ -3550,6 +3578,157 @@ class StockAnalysisPipeline:
                 type(exc).__name__,
             )
 
+    def _build_user_holding_context(
+        self,
+        code: str,
+        current_price: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Build personal holding cost-basis context from optional MY_HOLDINGS config."""
+        raw_holdings = getattr(self.config, "my_holdings", None)
+        if not isinstance(raw_holdings, dict) or not raw_holdings:
+            return None
+        key = str(code or "").strip().upper()
+        entry = raw_holdings.get(key)
+        if not isinstance(entry, dict) or not entry.get("avg_cost"):
+            return {"configured": True, "is_held": False}
+        avg_cost = float(entry["avg_cost"])
+        pnl_pct: Optional[float] = None
+        if current_price is not None and current_price > 0 and avg_cost > 0:
+            pnl_pct = round((float(current_price) - avg_cost) / avg_cost * 100.0, 2)
+        payload: Dict[str, Any] = {
+            "configured": True,
+            "is_held": True,
+            "avg_cost": avg_cost,
+            "current_price": round(float(current_price), 4) if current_price else None,
+            "unrealized_pnl_pct": pnl_pct,
+        }
+        if entry.get("shares") is not None:
+            payload["shares"] = entry["shares"]
+        return payload
+
+    def _persist_single_pass_strategy_samples_after_history_save(
+        self,
+        *,
+        result: AnalysisResult,
+        analysis_history_id: int,
+        stock_code: str,
+        analysis_context_pack_overview: Optional[Dict[str, Any]],
+    ) -> int:
+        """Persist single-pass dashboard.strategy_synthesis skill opinions into skill_opinion_samples."""
+        dashboard = getattr(result, "dashboard", None)
+        if not isinstance(dashboard, dict):
+            return 0
+        synthesis = dashboard.get("strategy_synthesis")
+        if not isinstance(synthesis, dict):
+            return 0
+
+        raw_entries: List[Dict[str, Any]] = []
+        for bucket_key in ("supporting_skills", "opposing_skills"):
+            bucket = synthesis.get(bucket_key)
+            if isinstance(bucket, list):
+                raw_entries.extend(item for item in bucket if isinstance(item, dict))
+        if not raw_entries:
+            return 0
+
+        try:
+            from src.agent.protocols import normalize_strategy_signal
+            from src.agent.runtime_facts import SkillOpinionFact
+            from src.services.skill_opinion_sample_service import SkillOpinionSampleService
+
+            now_ts = time.time()
+            seen_skills: set[str] = set()
+            opinions: List[SkillOpinionFact] = []
+            for item in raw_entries:
+                raw_skill_id = str(item.get("skill_id") or "").strip()
+                if not raw_skill_id:
+                    continue
+                if raw_skill_id.lower() in {"default_bull_trend", "default bull trend"}:
+                    raw_skill_id = "bull_trend"
+                if raw_skill_id in seen_skills:
+                    continue
+                sig, invalid, _ = normalize_strategy_signal(item.get("signal"))
+                if invalid:
+                    continue
+                raw_conf = item.get("confidence", 0.5)
+                try:
+                    conf = float(raw_conf)
+                    if conf > 1.0 and conf <= 100.0:
+                        conf = conf / 100.0
+                    conf = max(0.0, min(1.0, conf))
+                except (TypeError, ValueError):
+                    conf = 0.5
+                seen_skills.add(raw_skill_id)
+                opinions.append(
+                    SkillOpinionFact(
+                        skill_id=raw_skill_id,
+                        signal=sig,
+                        confidence=round(conf, 4),
+                        observed_at=now_ts,
+                        skill_version="single-pass-v1",
+                        horizon="medium",
+                    )
+                )
+            if not opinions:
+                return 0
+
+            quality_level = None
+            if isinstance(analysis_context_pack_overview, dict):
+                quality = analysis_context_pack_overview.get("data_quality")
+                if isinstance(quality, dict):
+                    quality_level = quality.get("level")
+
+            inserted = SkillOpinionSampleService(db_manager=self.db).persist(
+                analysis_history_id=analysis_history_id,
+                stock_code=stock_code,
+                opinions=opinions,
+                data_quality_level=quality_level,
+            )
+            if inserted:
+                logger.info(
+                    "Persisted single-pass strategy opinion samples: stock_code=%s inserted=%s",
+                    stock_code,
+                    inserted,
+                )
+            return inserted
+        except Exception as exc:
+            logger.warning(
+                "Single-pass strategy sample persistence skipped: stock_code=%s error_type=%s",
+                stock_code,
+                type(exc).__name__,
+            )
+            return 0
+
+    def _run_post_analysis_outcome_evaluation(self) -> None:
+        """Evaluate matured skill opinion and decision signal outcomes locally (fail-open)."""
+        try:
+            from src.services.skill_opinion_outcome_service import SkillOpinionOutcomeService
+
+            skill_res = SkillOpinionOutcomeService(db_manager=self.db).run_outcomes(limit=100)
+            if skill_res.get("processed_keys"):
+                logger.info(
+                    "Skill opinion outcome evaluation completed: processed=%s created=%s updated=%s failed=%s",
+                    skill_res.get("processed_keys", 0),
+                    skill_res.get("created", 0),
+                    skill_res.get("updated", 0),
+                    skill_res.get("failed", 0),
+                )
+        except Exception as exc:
+            logger.warning("Skill opinion outcome evaluation skipped: %s", exc)
+
+        try:
+            from src.services.decision_signal_outcome_service import DecisionSignalOutcomeService
+
+            sig_res = DecisionSignalOutcomeService(db_manager=self.db).run_outcomes(limit=100)
+            if sig_res.get("created") or sig_res.get("updated"):
+                logger.info(
+                    "Decision signal outcome evaluation completed: created=%s updated=%s skipped=%s",
+                    sig_res.get("created", 0),
+                    sig_res.get("updated", 0),
+                    sig_res.get("skipped", 0),
+                )
+        except Exception as exc:
+            logger.warning("Decision signal outcome evaluation skipped: %s", exc)
+
     def _extract_decision_signal_after_history_save(
         self,
         *,
@@ -4313,7 +4492,11 @@ class StockAnalysisPipeline:
         
         logger.info("===== Analysis completed =====")
         logger.info(f"Succeeded: {success_count}, failed: {fail_count}, elapsed: {elapsed_time:.2f}s")
-        
+
+        # 结算到期历史信号与单策略样本的事后胜率（仅读本地 SQLite 日线，零网络请求，fail-open）
+        if results and not dry_run:
+            self._run_post_analysis_outcome_evaluation()
+
         # 保存报告到本地文件（无论是否推送通知都保存）
         if results and not dry_run:
             self._save_local_report(results, report_type)

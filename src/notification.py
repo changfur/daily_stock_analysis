@@ -1392,6 +1392,10 @@ class NotificationService(
         ]
         self._append_market_status_line(report_lines, results, report_language)
 
+        # === 新增：15 秒重点异动导读（仅在有信号翻倍/大幅评分跳动/事件倒数/触发价位时渲染）===
+        if results:
+            self._append_actionable_highlights(report_lines, sorted_results, history_by_code, report_language)
+
         # === 新增：分析结果摘要 (Issue #112) ===
         if results:
             report_lines.extend([
@@ -1480,6 +1484,7 @@ class NotificationService(
                     f"⏰ **{labels['time_sensitivity_label']}**: {time_sense}",
                     "",
                 ])
+                self._append_user_holding_callout(report_lines, dashboard, report_language)
                 # 持仓分类建议
                 if pos_advice:
                     report_lines.extend([
@@ -1734,6 +1739,8 @@ class NotificationService(
                     "---",
                     "",
                 ])
+
+        self._append_weekly_strategy_scorecard(report_lines, report_date, report_language)
 
         # 底部（去除免责声明）
         report_lines.extend([
@@ -2475,6 +2482,235 @@ class NotificationService(
             *rows,
             "",
         ])
+
+    @staticmethod
+    def _extract_first_price_number(raw: Any) -> Optional[float]:
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            val = float(raw)
+            return val if val > 0 else None
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        import re
+        match = re.search(r"(\d[\d,]*(?:\.\d+)?)", raw)
+        if not match:
+            return None
+        try:
+            val = float(match.group(1).replace(",", ""))
+            return val if val > 0 else None
+        except ValueError:
+            return None
+
+    def _append_actionable_highlights(
+        self,
+        lines: List[str],
+        results: List[AnalysisResult],
+        history_by_code: Dict[str, List[Dict[str, Any]]],
+        report_language: str,
+    ) -> None:
+        """Append a compact 15-second highlights block for notable changes/events only."""
+        if not results:
+            return
+        en = report_language == "en"
+        highlights: List[str] = []
+        for r in results:
+            tags: List[str] = []
+            display_name = self._get_display_name(r, report_language)
+            signal_text, _, _ = self._get_signal_level(r)
+            hist_items = history_by_code.get(r.code) or []
+            if hist_items and isinstance(hist_items[0], dict):
+                prev = hist_items[0]
+                prev_score = prev.get("sentiment_score")
+                if isinstance(prev_score, (int, float)) and isinstance(r.sentiment_score, (int, float)):
+                    diff = int(r.sentiment_score) - int(prev_score)
+                    if abs(diff) >= 10:
+                        tags.append(
+                            f"Score {int(prev_score)}->{int(r.sentiment_score)} ({diff:+d})"
+                            if en
+                            else f"评分 {int(prev_score)}→{int(r.sentiment_score)}（{diff:+d}）"
+                        )
+                prev_advice = str(
+                    prev.get("action_label")
+                    or localize_operation_advice(prev.get("operation_advice") or "", report_language)
+                ).strip()
+                if prev_advice and signal_text and prev_advice != signal_text:
+                    tags.append(
+                        f"Signal flip {prev_advice}->{signal_text}"
+                        if en
+                        else f"信号切换 {prev_advice}→{signal_text}"
+                    )
+
+            # Upcoming earnings / ex-dividend <= 5 days
+            fc = getattr(r, "fundamental_context", None)
+            earnings_d = (
+                fc.get("earnings", {}).get("data", {})
+                if isinstance(fc, dict) and isinstance(fc.get("earnings"), dict)
+                else {}
+            )
+            upcoming = earnings_d.get("upcoming_events", {}) if isinstance(earnings_d, dict) else {}
+            if isinstance(upcoming, dict):
+                d_ed = upcoming.get("days_to_earnings")
+                if isinstance(d_ed, (int, float)) and 0 <= int(d_ed) <= 5:
+                    ed = upcoming.get("next_earnings_date") or ""
+                    tags.append(
+                        f"Earnings in {int(d_ed)}d ({ed})"
+                        if en
+                        else f"财报倒数 {int(d_ed)} 天（{ed}）"
+                    )
+                d_exd = upcoming.get("days_to_ex_dividend")
+                if isinstance(d_exd, (int, float)) and 0 <= int(d_exd) <= 5:
+                    exd = upcoming.get("next_ex_dividend_date") or ""
+                    tags.append(
+                        f"Ex-div in {int(d_exd)}d ({exd})"
+                        if en
+                        else f"除息倒数 {int(d_exd)} 天（{exd}）"
+                    )
+
+            # Price proximity to ideal buy / stop-loss & user holding alert
+            dash = r.dashboard if isinstance(getattr(r, "dashboard", None), dict) else {}
+            sniper = (
+                dash.get("battle_plan", {}).get("sniper_points", {})
+                if isinstance(dash.get("battle_plan"), dict)
+                else {}
+            )
+            curr_px = self._extract_first_price_number(getattr(r, "current_price", None))
+            if curr_px is None and isinstance(dash.get("data_perspective"), dict):
+                curr_px = self._extract_first_price_number(
+                    (dash["data_perspective"].get("price_position") or {}).get("current_price")
+                )
+            if curr_px and isinstance(sniper, dict):
+                stop_px = self._extract_first_price_number(sniper.get("stop_loss"))
+                ideal_px = self._extract_first_price_number(sniper.get("ideal_buy"))
+                if stop_px and curr_px <= stop_px * 1.03:
+                    tags.append(
+                        f"Near stop-loss ({curr_px:.2f} vs {stop_px:.2f})"
+                        if en
+                        else f"逼近止损线（现价 {curr_px:.2f} / 止损 {stop_px:.2f}）"
+                    )
+                elif ideal_px and (not stop_px or curr_px > stop_px) and curr_px <= ideal_px * 1.02:
+                    tags.append(
+                        f"In ideal buy zone ({curr_px:.2f} vs {ideal_px:.2f})"
+                        if en
+                        else f"进入理想买点区（现价 {curr_px:.2f} / 买点 {ideal_px:.2f}）"
+                    )
+
+            uh = dash.get("user_holding") if isinstance(dash.get("user_holding"), dict) else None
+            if uh and uh.get("is_held") and uh.get("unrealized_pnl_pct") is not None:
+                pnl = float(uh["unrealized_pnl_pct"])
+                if pnl <= -8.0 or pnl >= 20.0:
+                    tags.append(
+                        f"Held P/L {pnl:+.1f}%"
+                        if en
+                        else f"持仓浮盈亏 {pnl:+.1f}%"
+                    )
+
+            if tags:
+                sep = " | " if en else "；"
+                highlights.append(f"- **{display_name}({r.code})**：{sep.join(tags)}")
+
+        if not highlights:
+            return
+        heading = "## 🔔 Key Actionable Highlights" if en else "## 🔔 今日重点异动"
+        lines.extend([
+            "",
+            heading,
+            "",
+            *highlights[:8],
+            "",
+        ])
+
+    @staticmethod
+    def _append_user_holding_callout(
+        lines: List[str],
+        dashboard: Dict[str, Any],
+        report_language: str,
+    ) -> None:
+        """Render a concise 1-line personal holding cost & unrealized P/L callout."""
+        uh = dashboard.get("user_holding") if isinstance(dashboard, dict) else None
+        if not isinstance(uh, dict) or not uh.get("is_held") or not uh.get("avg_cost"):
+            return
+        avg_cost = float(uh["avg_cost"])
+        curr_px = uh.get("current_price")
+        pnl_pct = uh.get("unrealized_pnl_pct")
+        shares = uh.get("shares")
+        pnl_txt = f"{float(pnl_pct):+.2f}%" if pnl_pct is not None else "N/A"
+        curr_txt = f"{float(curr_px):.2f}" if curr_px is not None else "N/A"
+        if report_language == "en":
+            shares_txt = f" | Qty {shares:g}" if shares else ""
+            lines.extend([
+                f"💼 **My Holding**: Cost {avg_cost:.2f} | Price {curr_txt} | Unrealized P/L **{pnl_txt}**{shares_txt}",
+                "",
+            ])
+        else:
+            shares_txt = f"｜持股 {shares:g} 股" if shares else ""
+            lines.extend([
+                f"💼 **我的持仓**：成本 {avg_cost:.2f}｜现价 {curr_txt}｜未实现损益 **{pnl_txt}**{shares_txt}",
+                "",
+            ])
+
+    def _append_weekly_strategy_scorecard(
+        self,
+        lines: List[str],
+        report_date: str,
+        report_language: str,
+        *,
+        force: bool = False,
+    ) -> None:
+        """Append a compact Friday strategy win-rate scorecard when evaluated outcomes exist."""
+        try:
+            is_friday = datetime.strptime(str(report_date)[:10], "%Y-%m-%d").weekday() == 4
+        except ValueError:
+            is_friday = False
+        if not (force or is_friday):
+            return
+        try:
+            from src.services.skill_opinion_performance_service import SkillOpinionPerformanceService
+            from src.report_language import localize_strategy_skill
+
+            stats = SkillOpinionPerformanceService().get_stats(horizons=("5d", "10d"))
+            buckets = stats.get("buckets") if isinstance(stats, dict) else []
+            evaluated_buckets = [b for b in buckets if isinstance(b, dict) and int(b.get("evaluated") or 0) > 0]
+            if not evaluated_buckets:
+                return
+
+            en = report_language == "en"
+            rows: List[str] = []
+            for b in evaluated_buckets[:9]:
+                skill_label = localize_strategy_skill(b.get("skill_id"), report_language)
+                horizon = str(b.get("horizon") or "")
+                ev = int(b.get("evaluated") or 0)
+                hit = int(b.get("hit") or 0)
+                miss = int(b.get("miss") or 0)
+                denom = hit + miss
+                hit_rate = f"{(hit / denom * 100.0):.1f}%" if denom > 0 else "N/A"
+                status_tag = (
+                    ("Sufficient" if b.get("sample_sufficient") else "Observational")
+                    if en
+                    else ("充分样本" if b.get("sample_sufficient") else "观察样本")
+                )
+                rows.append(f"| {skill_label} | {horizon} | {ev} | {hit}/{denom} ({hit_rate}) | {status_tag} |")
+
+            if not rows:
+                return
+            if en:
+                lines.extend([
+                    "## 🏆 Weekly Strategy Win-Rate Scorecard (Friday Review)",
+                    "",
+                    "| Strategy | Horizon | Evaluated | Hit Rate | Sample Status |",
+                    "|------|------|------|------|------|",
+                    *rows,
+                    "",
+                ])
+            else:
+                lines.extend([
+                    "## 🏆 策略胜率追踪（周五复盘）",
+                    "",
+                    "| 策略 | 周期 | 已结算样本 | 方向命中率 | 样本状态 |",
+                    "|------|------|------|------|------|",
+                    *rows,
+                    "",
+                ])
+        except Exception as exc:
+            logger.debug("Weekly strategy scorecard skipped: %s", exc)
 
     def _append_fundamental_blocks(self, lines: List[str], result: AnalysisResult) -> None:
         """Append 财务摘要 / 股东回报 / 关联板块 markdown blocks.

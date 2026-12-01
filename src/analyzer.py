@@ -5614,6 +5614,152 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 {guard}
 {warn_block + chr(10) if warn_block else ""}"""
 
+        # 添加近 4 季财报趋势与自由现金流 + EPS 惊喜纪录与分析师预估修正（非 ETF）
+        q_trend = earnings_data.get("quarterly_trend", {}) if isinstance(earnings_data, dict) else {}
+        e_surprise = earnings_data.get("earnings_surprise", {}) if isinstance(earnings_data, dict) else {}
+        e_revisions = earnings_data.get("eps_revisions", {}) if isinstance(earnings_data, dict) else {}
+        if not context.get("is_index_etf"):
+            trend_rows: List[str] = []
+            if isinstance(q_trend, dict) and isinstance(q_trend.get("quarters"), list) and len(q_trend["quarters"]) >= 2:
+                q_list = q_trend["quarters"]
+                q_ccy = str(q_trend.get("currency") or "").upper()
+                q_mom = str(q_trend.get("revenue_momentum") or "")
+                q_mom_zh = {
+                    "accelerating": "加速成长",
+                    "steady_growth": "稳健成长",
+                    "decelerating": "增速放缓",
+                    "contracting": "营收回落",
+                }.get(q_mom, "")
+                q_mom_en = {
+                    "accelerating": "Accelerating",
+                    "steady_growth": "Steady Growth",
+                    "decelerating": "Decelerating",
+                    "contracting": "Contracting",
+                }.get(q_mom, "")
+
+                def _fmt_rev_short(val: float) -> str:
+                    if abs(val) >= 1e9:
+                        return f"{val / 1e9:.2f}B"
+                    if abs(val) >= 1e6:
+                        return f"{val / 1e6:.1f}M"
+                    return f"{val:,.0f}"
+
+                rev_seq = [f"{q['period'][:7]}: {_fmt_rev_short(q['revenue'])}" for q in q_list if q.get("revenue") is not None]
+                if rev_seq:
+                    seq_txt = " -> ".join(rev_seq)
+                    ccy_tag = f" ({q_ccy})" if q_ccy else ""
+                    if english:
+                        trend_rows.append(f"| 4Q Revenue Trajectory{ccy_tag} | {seq_txt} | {q_mom_en or 'Quarterly revenue progression'} |")
+                    else:
+                        trend_rows.append(f"| 近 4 季营收走势{ccy_tag} | {seq_txt} | {q_mom_zh or '季度营收演变'} |")
+
+                gm_seq = [f"{q['gross_margin_pct']:.1f}%" for q in q_list if q.get("gross_margin_pct") is not None]
+                if len(gm_seq) >= 2:
+                    gm_delta = q_trend.get("gross_margin_delta_pp")
+                    gm_t = str(q_trend.get("gross_margin_trend") or "")
+                    gm_zh = {"expanding": "毛利率扩张", "compressing": "毛利率承压", "stable": "毛利率稳定"}.get(gm_t, "")
+                    gm_en = {"expanding": "Expanding", "compressing": "Compressing", "stable": "Stable"}.get(gm_t, "")
+                    delta_txt = f" ({gm_delta:+.1f}pp)" if gm_delta is not None else ""
+                    if english:
+                        trend_rows.append(f"| 4Q Gross Margin Trend | {' -> '.join(gm_seq)}{delta_txt} | {gm_en or 'Margin trajectory'} |")
+                    else:
+                        trend_rows.append(f"| 近 4 季毛利率走势 | {' -> '.join(gm_seq)}{delta_txt} | {gm_zh or '盈利质量变化'} |")
+
+                fcf_pos = q_trend.get("fcf_positive_quarters")
+                fcf_tot = q_trend.get("fcf_total_quarters")
+                latest_fcf = q_trend.get("latest_free_cash_flow")
+                if fcf_pos is not None and fcf_tot:
+                    fcf_latest_txt = _fmt_rev_short(latest_fcf) if latest_fcf is not None else "N/A"
+                    if english:
+                        trend_rows.append(
+                            f"| Free Cash Flow (FCF) | Positive {int(fcf_pos)}/{int(fcf_tot)} quarters (latest {fcf_latest_txt}) | Cash generation quality |"
+                        )
+                    else:
+                        trend_rows.append(
+                            f"| 自由现金流 (FCF) | 近 {int(fcf_tot)} 季有 {int(fcf_pos)} 季为正（最新 {fcf_latest_txt}） | 现金造血能力验证 |"
+                        )
+
+            if isinstance(e_surprise, dict) and e_surprise.get("total_quarters"):
+                b_cnt = int(e_surprise.get("beat_count") or 0)
+                t_cnt = int(e_surprise.get("total_quarters") or 0)
+                avg_s = e_surprise.get("avg_surprise_pct")
+                avg_txt = f" (avg {avg_s:+.1f}%)" if (avg_s is not None and english) else (f"（平均超预期 {avg_s:+.1f}%）" if avg_s is not None else "")
+                if english:
+                    trend_rows.append(
+                        f"| EPS Surprise Streak | Beat {b_cnt}/{t_cnt} quarters{avg_txt} | Execution & expectation-beat track record |"
+                    )
+                else:
+                    trend_rows.append(
+                        f"| 财报 EPS 超预期纪录 | 近 {t_cnt} 季有 {b_cnt} 季超预期{avg_txt} | 业绩兑现与预期差核心依据 |"
+                    )
+
+            if isinstance(e_revisions, dict) and e_revisions.get("periods"):
+                up30 = int(e_revisions.get("total_up_30d") or 0)
+                dn30 = int(e_revisions.get("total_down_30d") or 0)
+                r_dir = str(e_revisions.get("direction") or "")
+                dir_zh = {"upward": "共识明显上修", "downward": "共识明显下修", "mixed": "多空分歧修正", "flat": "暂无修正"}.get(r_dir, "")
+                dir_en = {"upward": "Upward revisions", "downward": "Downward revisions", "mixed": "Mixed revisions", "flat": "Flat"}.get(r_dir, "")
+                if english:
+                    trend_rows.append(f"| 30D Analyst EPS Revisions | Up {up30} / Down {dn30} | {dir_en or 'Estimate momentum'} |")
+                else:
+                    trend_rows.append(f"| 近 30 日分析师 EPS 修正 | 上修 {up30} 次 / 下修 {dn30} 次 | {dir_zh or '华尔街预期动能'} |")
+
+            if trend_rows:
+                t_block = "\n".join(trend_rows)
+                if english:
+                    prompt += f"""
+### Multi-Quarter Fundamental Trend & Earnings Revisions
+| Metric | Value | Context |
+|------|------|------|
+{t_block}
+
+> Note: Use multi-quarter revenue/margin trajectory, FCF consistency, EPS beat streaks, and 30D analyst revisions to judge whether medium-term fundamentals are accelerating or peaking.
+"""
+                else:
+                    prompt += f"""
+### 近 4 季基本面趋势与华尔街预期修正
+| 指标 | 数值 | 参考解读 |
+|------|------|------|
+{t_block}
+
+> 综合参考：请结合近 4 季营收与毛利率拐点、自由现金流质量、EPS 连续超预期纪录及近 30 日分析师预估上修/下修方向，作为「成长质量」与「预期重估」策略的核心中长线依据。
+"""
+
+        # 添加个人持仓成本上下文（若配置了 MY_HOLDINGS）
+        user_holding = context.get("user_holding") if isinstance(context, dict) else None
+        if isinstance(user_holding, dict) and user_holding.get("configured"):
+            if user_holding.get("is_held"):
+                avg_cost = user_holding.get("avg_cost")
+                pnl_pct = user_holding.get("unrealized_pnl_pct")
+                shares = user_holding.get("shares")
+                shares_txt = f", {shares:g} shares" if (shares and english) else (f"，持有 {shares:g} 股" if shares else "")
+                pnl_txt = f"{pnl_pct:+.2f}%" if pnl_pct is not None else "N/A"
+                if english:
+                    prompt += f"""
+### User Portfolio Position Context
+- Status: **Currently Held** (avg cost: {avg_cost:.2f}{shares_txt}, unrealized P/L: {pnl_txt})
+- Guidance: Tailor `one_sentence`, `has_position`, and `risk_control` directly to this real cost basis (e.g. concrete trailing profit-protection price if in profit, or concrete stop-loss / staged add plan if underwater).
+"""
+                else:
+                    prompt += f"""
+### 个人持仓成本参考（用户真实持仓）
+- 状态：**已持股**（平均成本：{avg_cost:.2f}{shares_txt}，当前未实现损益：{pnl_txt}）
+- 建议要求：请让「一句话决策」「持仓者建议」与「风控策略」直接贴合用户真实成本价（若已有明显浮盈，请明确给出具体的移动停利/利润保护价位；若处于浮亏，请给出具体的止损离场价或分批摊平条件，避免泛泛而谈）。
+"""
+            else:
+                if english:
+                    prompt += """
+### User Portfolio Position Context
+- Status: **Watchlist (Not Currently Held)**
+- Guidance: Focus `one_sentence` and `no_position` on actionable entry timing, concrete pullback buy zones, and invalidation levels.
+"""
+                else:
+                    prompt += """
+### 个人持仓成本参考
+- 状态：**纯观察名单（目前空仓未持有）**
+- 建议要求：请让「一句话决策」与「空仓者建议」聚焦在具体的分批入场条件、回踩支撑价位与追高警示。
+"""
+
         capital_flow_block = (
             fundamental_context.get("capital_flow", {})
             if isinstance(fundamental_context, dict)

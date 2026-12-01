@@ -1724,6 +1724,230 @@ class TestAnalyticalQualityUpgrades(unittest.TestCase):
         self.assertEqual(captured_yf.get("end"), "2026-12-02")
         self.assertEqual(len(df_raw), 1)
 
+    def test_four_quarter_trend_fcf_eps_surprise_revisions_and_bilingual_prompt(self):
+        import re
+        import pandas as pd
+        from unittest.mock import MagicMock, patch
+        from data_provider.yfinance_fundamental_adapter import YfinanceFundamentalAdapter
+        from src.analyzer import GeminiAnalyzer
+
+        q_cols = pd.to_datetime(["2026-09-30", "2026-06-30", "2026-03-31", "2025-12-31"])
+        income_df = pd.DataFrame(
+            {
+                q_cols[0]: [120e9, 72e9, 48e9, 30e9],
+                q_cols[1]: [105e9, 60.9e9, 40e9, 25e9],
+                q_cols[2]: [96e9, 53.76e9, 35e9, 21e9],
+                q_cols[3]: [90e9, 48.6e9, 31e9, 19e9],
+            },
+            index=["Total Revenue", "Gross Profit", "Operating Income", "Net Income"],
+        )
+        cashflow_df = pd.DataFrame(
+            {
+                q_cols[0]: [42e9, -12e9],
+                q_cols[1]: [38e9, -11e9],
+                q_cols[2]: [34e9, -10e9],
+                q_cols[3]: [30e9, -9e9],
+            },
+            index=["Operating Cash Flow", "Capital Expenditure"],
+        )
+        eh_df = pd.DataFrame(
+            {
+                "epsEstimate": [1.0, 1.1, 1.2, 1.3],
+                "epsActual": [1.08, 1.21, 1.28, 1.43],
+                "surprisePercent": [0.08, 0.10, 0.0667, 0.10],
+            },
+            index=pd.to_datetime(["2025-12-31", "2026-03-31", "2026-06-30", "2026-09-30"]),
+        )
+        rev_df = pd.DataFrame(
+            {
+                "upLast7days": [2, 1, 3, 2],
+                "upLast30days": [12, 8, 15, 10],
+                "downLast7days": [0, 0, 1, 0],
+                "downLast30days": [1, 2, 1, 1],
+            },
+            index=["0q", "+1q", "0y", "+1y"],
+        )
+        ticker = MagicMock()
+        info = {"currency": "USD", "financialCurrency": "USD", "quoteType": "EQUITY", "currentPrice": 150.0}
+        ticker.get_info.return_value = info
+        ticker.info = info
+        ticker.quarterly_income_stmt = income_df
+        ticker.quarterly_cashflow = cashflow_df
+        ticker.dividends = pd.Series(dtype="float64")
+        ticker.calendar = {}
+        ticker.earnings_history = eh_df
+        ticker.eps_revisions = rev_df
+
+        with patch("yfinance.Ticker", return_value=ticker):
+            bundle = YfinanceFundamentalAdapter().get_fundamental_bundle("NVDA")
+
+        qt = bundle["earnings"]["quarterly_trend"]
+        self.assertEqual(qt["revenue_momentum"], "accelerating")
+        self.assertEqual(qt["gross_margin_trend"], "expanding")
+        self.assertEqual(qt["fcf_positive_quarters"], 4)
+        self.assertEqual(qt["fcf_total_quarters"], 4)
+
+        es = bundle["earnings"]["earnings_surprise"]
+        self.assertEqual(es["beat_count"], 4)
+        self.assertEqual(es["total_quarters"], 4)
+        self.assertGreater(es["avg_surprise_pct"], 8.0)
+
+        er = bundle["earnings"]["eps_revisions"]
+        self.assertEqual(er["direction"], "upward")
+        self.assertEqual(er["total_up_30d"], 45)
+        self.assertEqual(er["total_down_30d"], 5)
+
+        analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
+        ctx = {
+            "code": "NVDA",
+            "stock_name": "NVIDIA",
+            "date": "2026-12-01",
+            "today": {"close": 150.0},
+            "fundamental_context": {"earnings": {"data": bundle["earnings"]}},
+            "user_holding": {
+                "configured": True,
+                "is_held": True,
+                "avg_cost": 120.0,
+                "current_price": 150.0,
+                "unrealized_pnl_pct": 25.0,
+                "shares": 100,
+            },
+        }
+        zh_prompt = analyzer._format_prompt(ctx, "NVIDIA", report_language="zh")
+        self.assertIn("### 近 4 季基本面趋势与华尔街预期修正", zh_prompt)
+        self.assertIn("加速成长", zh_prompt)
+        self.assertIn("毛利率扩张", zh_prompt)
+        self.assertIn("近 4 季有 4 季超预期", zh_prompt)
+        self.assertIn("上修 45 次 / 下修 5 次", zh_prompt)
+        self.assertIn("### 个人持仓成本参考（用户真实持仓）", zh_prompt)
+        self.assertIn("+25.00%", zh_prompt)
+
+        en_prompt = analyzer._format_prompt(ctx, "NVIDIA", report_language="en")
+        self.assertIn("### Multi-Quarter Fundamental Trend & Earnings Revisions", en_prompt)
+        self.assertIn("Accelerating", en_prompt)
+        self.assertIn("Beat 4/4 quarters", en_prompt)
+        self.assertIn("Up 45 / Down 5", en_prompt)
+        self.assertIn("### User Portfolio Position Context", en_prompt)
+        self.assertEqual(re.findall(r"[\u4e00-\u9fff]", en_prompt), [])
+
+    def test_my_holdings_highlights_card_friday_scorecard_skill_samples_and_rss_retry(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+        from src.analyzer import AnalysisResult
+        from src.config import parse_my_holdings
+        from src.core.pipeline import StockAnalysisPipeline
+        from src.notification import NotificationService
+        from src.search_service import GoogleNewsRSSSearchProvider
+
+        # 1. MY_HOLDINGS parser + pipeline holding context
+        parsed = parse_my_holdings("2330.TW:1850, nvda:120:100; bad_entry, 2618.TW:42.5")
+        self.assertEqual(parsed["2330.TW"], {"avg_cost": 1850.0})
+        self.assertEqual(parsed["NVDA"], {"avg_cost": 120.0, "shares": 100.0})
+        self.assertEqual(parsed["2618.TW"], {"avg_cost": 42.5})
+        self.assertNotIn("BAD_ENTRY", parsed)
+
+        pipe = object.__new__(StockAnalysisPipeline)
+        pipe.config = SimpleNamespace(my_holdings=parsed)
+        held_ctx = pipe._build_user_holding_context("nvda", 150.0)
+        self.assertTrue(held_ctx["is_held"])
+        self.assertEqual(held_ctx["unrealized_pnl_pct"], 25.0)
+        watch_ctx = pipe._build_user_holding_context("AMD", 420.0)
+        self.assertTrue(watch_ctx["configured"])
+        self.assertFalse(watch_ctx["is_held"])
+
+        # 2. Single-pass strategy_synthesis persists into SkillOpinionSampleService
+        fake_sample_svc = MagicMock()
+        fake_sample_svc.persist.return_value = 3
+        pipe.db = MagicMock()
+        sample_res = AnalysisResult(
+            code="NVDA",
+            name="NVIDIA",
+            sentiment_score=72,
+            trend_prediction="看多",
+            operation_advice="买入",
+            decision_type="buy",
+            current_price=150.0,
+            fundamental_context={"earnings": {"data": {"upcoming_events": {"next_earnings_date": "2026-12-04", "days_to_earnings": 3}}}},
+            dashboard={
+                "core_conclusion": {"one_sentence": "基本面强劲", "signal_type": "🟢买入信号"},
+                "user_holding": held_ctx,
+                "intelligence": {"risk_alerts": []},
+                "battle_plan": {"sniper_points": {"ideal_buy": "148.00美元", "stop_loss": "138.00美元"}},
+                "strategy_synthesis": {
+                    "final_signal": "buy",
+                    "consensus_level": "high",
+                    "supporting_skills": [
+                        {"skill_id": "growth_quality", "signal": "buy", "confidence": 0.85},
+                        {"skill_id": "expectation_repricing", "signal": "buy", "confidence": 0.80},
+                    ],
+                    "opposing_skills": [
+                        {"skill_id": "default_bull_trend", "signal": "hold", "confidence": 0.65},
+                    ],
+                },
+            },
+        )
+        with patch("src.services.skill_opinion_sample_service.SkillOpinionSampleService", return_value=fake_sample_svc):
+            inserted = pipe._persist_single_pass_strategy_samples_after_history_save(
+                result=sample_res,
+                analysis_history_id=42,
+                stock_code="NVDA",
+                analysis_context_pack_overview={"data_quality": {"level": "good"}},
+            )
+        self.assertEqual(inserted, 3)
+        persisted_opinions = fake_sample_svc.persist.call_args.kwargs["opinions"]
+        self.assertEqual([o.skill_id for o in persisted_opinions], ["growth_quality", "expectation_repricing", "bull_trend"])
+
+        # 3. Dashboard report renders 15s highlights card, personal holding callout, and Friday strategy scorecard
+        svc = object.__new__(NotificationService)
+        svc._report_summary_only = False
+        svc._history_compare_cache = {}
+        svc._config = None
+        svc._report_show_llm_model = False
+        fake_hist = {
+            "history_by_code": {
+                "NVDA": [{"created_at": "2026-11-30 10:00:00", "sentiment_score": 55, "operation_advice": "观望", "trend_prediction": "震荡"}]
+            }
+        }
+        fake_perf = MagicMock()
+        fake_perf.get_stats.return_value = {
+            "buckets": [
+                {"skill_id": "growth_quality", "horizon": "5d", "evaluated": 12, "hit": 9, "miss": 3, "sample_sufficient": False},
+                {"skill_id": "bull_trend", "horizon": "10d", "evaluated": 32, "hit": 22, "miss": 10, "sample_sufficient": True},
+            ]
+        }
+        # 2026-12-04 is a Friday -> triggers Friday strategy scorecard
+        with patch.object(svc, "_get_history_compare_context", return_value=fake_hist), patch(
+            "src.services.skill_opinion_performance_service.SkillOpinionPerformanceService",
+            return_value=fake_perf,
+        ):
+            report = svc.generate_dashboard_report([sample_res], report_date="2026-12-04")
+
+        self.assertIn("## 🔔 今日重点异动", report)
+        self.assertIn("评分 55→72（+17）", report)
+        self.assertIn("信号切换 观望→买入", report)
+        self.assertIn("财报倒数 3 天（2026-12-04）", report)
+        self.assertIn("进入理想买点区", report)
+        self.assertIn("持仓浮盈亏 +25.0%", report)
+        self.assertIn("💼 **我的持仓**：成本 120.00｜现价 150.00｜未实现损益 **+25.00%**｜持股 100 股", report)
+        self.assertIn("## 🏆 策略胜率追踪（周五复盘）", report)
+        self.assertIn("| 成长质量 | 5d | 12 | 9/12 (75.0%) | 观察样本 |", report)
+        self.assertIn("| 默认多头趋势 | 10d | 32 | 22/32 (68.8%) | 充分样本 |", report)
+
+        # 4. GoogleNewsRSSSearchProvider retries once after HTTP 429
+        ok_xml = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<rss><channel><item><title>NVDA beats - Reuters</title>'
+            b'<link>https://example.com/1</link><pubDate>Tue, 01 Dec 2026 08:00:00 GMT</pubDate>'
+            b'</item></channel></rss>'
+        )
+        resp_429 = MagicMock(status_code=429, content=b"")
+        resp_200 = MagicMock(status_code=200, content=ok_xml)
+        with patch("requests.get", side_effect=[resp_429, resp_200]) as mock_get:
+            rss_res = GoogleNewsRSSSearchProvider(min_request_interval_sec=0.0).search("NVDA stock", max_results=3, days=3)
+        self.assertTrue(rss_res.success)
+        self.assertEqual(mock_get.call_count, 2)
+        self.assertEqual(len(rss_res.results), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

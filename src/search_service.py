@@ -2270,10 +2270,30 @@ class GoogleNewsRSSSearchProvider(BaseSearchProvider):
     _CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
     _HTML_TAG_RE = re.compile(r"<[^>]+>")
     _WHITESPACE_RE = re.compile(r"\s+")
+    _rate_limit_lock = threading.Lock()
+    _last_request_monotonic: float = 0.0
+    _DEFAULT_MIN_INTERVAL_SEC: float = 0.55
+    _RETRY_429_BACKOFF_SEC: float = 1.5
 
-    def __init__(self, timeout_seconds: int = 10):
+    def __init__(self, timeout_seconds: int = 10, min_request_interval_sec: Optional[float] = None):
         super().__init__([], "GoogleNewsRSS")
         self._timeout_seconds = max(1, int(timeout_seconds or 10))
+        self._min_request_interval_sec = (
+            self._DEFAULT_MIN_INTERVAL_SEC
+            if min_request_interval_sec is None
+            else max(0.0, float(min_request_interval_sec))
+        )
+
+    @classmethod
+    def _throttle(cls, min_interval_sec: float) -> None:
+        if min_interval_sec <= 0:
+            return
+        with cls._rate_limit_lock:
+            now = time.monotonic()
+            wait_sec = min_interval_sec - (now - cls._last_request_monotonic)
+            if wait_sec > 0:
+                time.sleep(wait_sec)
+            cls._last_request_monotonic = time.monotonic()
 
     @property
     def is_available(self) -> bool:
@@ -2331,15 +2351,26 @@ class GoogleNewsRSSSearchProvider(BaseSearchProvider):
             "Accept": "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
         }
         try:
-            response = requests.get(url, headers=headers, timeout=self._timeout_seconds)
+            response = None
+            for attempt in range(2):
+                self._throttle(self._min_request_interval_sec)
+                response = requests.get(url, headers=headers, timeout=self._timeout_seconds)
+                if response.status_code == 429 and attempt == 0:
+                    backoff = self._RETRY_429_BACKOFF_SEC if self._min_request_interval_sec > 0 else 0.0
+                    logger.warning("[%s] HTTP 429 for '%s', backing off %.1fs and retrying once", self.name, clean_query, backoff)
+                    if backoff > 0:
+                        time.sleep(backoff)
+                    continue
+                break
             elapsed = time.time() - start_time
-            if response.status_code != 200:
+            if response is None or response.status_code != 200:
+                status_code = response.status_code if response is not None else "unknown"
                 return SearchResponse(
                     query=query,
                     results=[],
                     provider=self.name,
                     success=False,
-                    error_message=f"HTTP {response.status_code}",
+                    error_message=f"HTTP {status_code}",
                     search_time=elapsed,
                 )
             xml_bytes = re.sub(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]", b"", response.content)
