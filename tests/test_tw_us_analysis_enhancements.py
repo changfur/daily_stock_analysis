@@ -240,9 +240,7 @@ class TestDailyWorkflowSplitAndDbCacheContract(unittest.TestCase):
         data = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
         # PyYAML parses top-level `on:` as boolean True
         triggers = data.get("on") or data.get(True)
-        crons = [item["cron"] for item in triggers["schedule"]]
-        self.assertIn("37 22 * * 1-5", crons)
-        self.assertIn("7 8 * * 1-5", crons)
+        self.assertNotIn("schedule", triggers)
 
         dispatch_inputs = triggers["workflow_dispatch"]["inputs"]
         self.assertIn("market_scope", dispatch_inputs)

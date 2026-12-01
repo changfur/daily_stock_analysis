@@ -1,12 +1,7 @@
 name: 每日股票分析
 
 on:
-  # 定时触发（美股早报 + 台股午后报，拆开执行互不拖累且各有最佳资料时效）
-  schedule:
-    - cron: '37 22 * * 1-5'   # 周一到周五 UTC 22:37 = 台北/北京 周二到周六 06:37（美股收盘后）
-    - cron: '7 8 * * 1-5'     # 周一到周五 UTC 08:07 = 台北/北京 周一到周五 16:07（台股三大法人与融资融券公布后）
-  
-  # 手动触发
+  # 由外部排程器（Google Apps Script）或手動透過 workflow_dispatch 觸發，避免 Fork 倉庫 GitHub 內建 schedule 靜默漏跑或延遲重複觸發
   workflow_dispatch:
     inputs:
       mode:
