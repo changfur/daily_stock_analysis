@@ -527,8 +527,29 @@ class YfinanceFundamentalAdapter:
                 result["errors"].append(f"eps_revisions:{type(exc).__name__}")
 
         # ---------------- dividend block ----------------
+        exchange_tz = str(info.get("exchangeTimezoneName") or "").strip() or None
+        if not exchange_tz:
+            if symbol.endswith((".TW", ".TWO")):
+                exchange_tz = "Asia/Taipei"
+            elif symbol.endswith(".HK"):
+                exchange_tz = "Asia/Hong_Kong"
+            elif symbol.endswith(".T"):
+                exchange_tz = "Asia/Tokyo"
+            elif symbol.endswith((".KS", ".KQ")):
+                exchange_tz = "Asia/Seoul"
+            elif "." not in symbol:
+                exchange_tz = "America/New_York"
+
         events: List[Dict[str, Any]] = []
         as_of_date = datetime.now(timezone.utc).date()
+        upcoming_as_of_date = as_of_date
+        if exchange_tz:
+            try:
+                from zoneinfo import ZoneInfo
+
+                upcoming_as_of_date = datetime.now(ZoneInfo(exchange_tz)).date()
+            except Exception:
+                upcoming_as_of_date = as_of_date
         try:
             div_series = ticker.dividends
         except Exception as exc:
@@ -650,19 +671,6 @@ class YfinanceFundamentalAdapter:
         except Exception:
             cal = None
 
-        exchange_tz = str(info.get("exchangeTimezoneName") or "").strip() or None
-        if not exchange_tz:
-            if symbol.endswith((".TW", ".TWO")):
-                exchange_tz = "Asia/Taipei"
-            elif symbol.endswith(".HK"):
-                exchange_tz = "Asia/Hong_Kong"
-            elif symbol.endswith(".T"):
-                exchange_tz = "Asia/Tokyo"
-            elif symbol.endswith((".KS", ".KQ")):
-                exchange_tz = "Asia/Seoul"
-            elif "." not in symbol:
-                exchange_tz = "America/New_York"
-
         def _parse_cal_date(raw_val: Any) -> Optional[Any]:
             if raw_val is None or isinstance(raw_val, bool):
                 return None
@@ -701,20 +709,20 @@ class YfinanceFundamentalAdapter:
 
         parsed_earnings = sorted(
             d for d in (_parse_cal_date(item) for item in earnings_candidates)
-            if d is not None and d >= as_of_date
+            if d is not None and d >= upcoming_as_of_date
         )
         if parsed_earnings:
             next_ed = parsed_earnings[0]
             upcoming_events["next_earnings_date"] = next_ed.isoformat()
-            upcoming_events["days_to_earnings"] = (next_ed - as_of_date).days
+            upcoming_events["days_to_earnings"] = (next_ed - upcoming_as_of_date).days
 
         parsed_ex_div = _parse_cal_date(ex_div_candidate)
-        if parsed_ex_div is not None and parsed_ex_div >= as_of_date:
+        if parsed_ex_div is not None and parsed_ex_div >= upcoming_as_of_date:
             upcoming_events["next_ex_dividend_date"] = parsed_ex_div.isoformat()
-            upcoming_events["days_to_ex_dividend"] = (parsed_ex_div - as_of_date).days
+            upcoming_events["days_to_ex_dividend"] = (parsed_ex_div - upcoming_as_of_date).days
 
         if upcoming_events:
-            upcoming_events["as_of"] = as_of_date.isoformat()
+            upcoming_events["as_of"] = upcoming_as_of_date.isoformat()
             result.setdefault("earnings", {})["upcoming_events"] = upcoming_events
             result["source_chain"].append("earnings.upcoming_events:yfinance")
 

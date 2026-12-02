@@ -381,7 +381,11 @@ class YfinanceFetcher(BaseFetcher):
                         df['date'] = parsed_dates
 
         # Strip exchange tzinfo while preserving the local exchange calendar date
-        if 'date' in df.columns and getattr(df['date'].dt, 'tz', None) is not None:
+        if (
+            'date' in df.columns
+            and pd.api.types.is_datetime64_any_dtype(df['date'])
+            and getattr(df['date'].dt, 'tz', None) is not None
+        ):
             df['date'] = df['date'].dt.tz_localize(None)
 
         # 计算涨跌幅（因为 yfinance 不直接提供）

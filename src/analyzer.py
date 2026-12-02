@@ -6765,10 +6765,11 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 ## 📰 舆情情报
 """
         if news_context:
-            safe_news_context = (
-                re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", str(news_context))
-                .replace("```", "'''")
-                .replace("</untrusted_news>", "&lt;/untrusted_news&gt;")
+            safe_news_context = re.sub(
+                r"</\s*untrusted_news\s*>",
+                "&lt;/untrusted_news&gt;",
+                re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", str(news_context)).replace("```", "'''"),
+                flags=re.IGNORECASE,
             )
         else:
             safe_news_context = ""

@@ -609,6 +609,23 @@ class StockAnalysisPipeline:
             saved_count = self.db.save_daily_data(df, code, source_name)
             logger.info(f"{stock_name}({code}) data saved (source: {source_name}, added {saved_count} rows)")
 
+            # If corporate-action price drift pruned older unadjusted rows, immediately backfill
+            # a full adjusted window (~120 trading days / ~240 calendar days) so MA60 & 60d outcomes stay intact.
+            consume_flag = getattr(self.db, "consume_price_drift_flag", None)
+            if callable(consume_flag) and consume_flag(code) and not _is_current_stock_cancelled():
+                try:
+                    logger.info(f"{stock_name}({code}) backfilling 120d adjusted history after price-drift prune...")
+                    df_backfill, src_backfill = self.fetcher_manager.get_daily_data(code, days=120)
+                    if df_backfill is not None and not df_backfill.empty:
+                        bf_saved = self.db.save_daily_data(df_backfill, code, src_backfill)
+                        # Consume flag again in case the backfill itself overlapped cleanly
+                        consume_flag(code)
+                        logger.info(
+                            f"{stock_name}({code}) adjusted-history backfill complete (source: {src_backfill}, added {bf_saved} rows)"
+                        )
+                except Exception as bf_exc:
+                    logger.warning(f"{stock_name}({code}) adjusted-history backfill skipped: {bf_exc}")
+
             return True, None
 
         except Exception as e:
@@ -3458,7 +3475,8 @@ class StockAnalysisPipeline:
             return df
         if market is None:
             market = get_market_for_stock(code)
-        market_today = get_market_now(market).date()
+        market_now = get_market_now(market)
+        market_today = market_now.date()
         if market and not is_market_open(market, market_today):
             return df
 
@@ -3469,7 +3487,8 @@ class StockAnalysisPipeline:
         )
         # If realtime quote explicitly carries a quote_date / provider_timestamp that is
         # older than market_today (e.g. pre-open US run after midnight NY time or stale close),
-        # do not fabricate a duplicate bar for market_today.
+        # do not fabricate a duplicate bar for market_today. Also skip dateless quotes
+        # (such as yfinance fast_info fallback) before the regular market open time.
         quote_bar_date: Optional[date] = None
         for _q_attr in ("quote_date", "provider_timestamp"):
             _raw_qd = getattr(realtime_quote, _q_attr, None)
@@ -3479,8 +3498,20 @@ class StockAnalysisPipeline:
                     break
                 except ValueError:
                     pass
-        if quote_bar_date is not None and quote_bar_date <= last_date and last_date < market_today:
-            return df
+        if last_date < market_today:
+            if quote_bar_date is not None and quote_bar_date <= last_date:
+                return df
+            if quote_bar_date is None:
+                _open_hhmm = {
+                    "us": (9, 30),
+                    "cn": (9, 30),
+                    "hk": (9, 30),
+                    "tw": (9, 0),
+                    "jp": (9, 0),
+                    "kr": (9, 0),
+                }.get((market or "").lower())
+                if _open_hhmm is not None and (market_now.hour, market_now.minute) < _open_hhmm:
+                    return df
 
         yesterday_close = float(df.iloc[-1]['close']) if len(df) > 0 else price
         open_p = getattr(realtime_quote, 'open_price', None) or getattr(

@@ -31,10 +31,10 @@ def parse_sniper_value(value: Any) -> Optional[float]:
         pass
 
     def _is_non_price_number(source_text: str, start_idx: int, end_idx: int) -> bool:
-        prefix = source_text[max(0, start_idx - 4):start_idx].upper()
+        prefix = source_text[max(0, start_idx - 6):start_idx].rstrip().upper()
         if prefix.endswith(("MA", "EMA", "SMA", "BOLL", "RSI", "ATR")):
             return True
-        suffix = source_text[end_idx:end_idx + 2]
+        suffix = source_text[end_idx:end_idx + 4].lstrip()
         if suffix and suffix[0] in ("日", "天", "周", "週", "月", "年", "%", "％", "倍"):
             return True
         if suffix[:1].lower() in ("d", "w") and (len(suffix) == 1 or not suffix[1].isalpha()):

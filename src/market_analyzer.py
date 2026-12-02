@@ -26,7 +26,7 @@ from src.report_language import normalize_report_language
 from src.search_service import SearchService
 from src.core.market_profile import get_profile, MarketProfile
 from src.core.market_strategy import get_market_strategy_blueprint
-from src.core.trading_calendar import get_market_now
+from src.core.trading_calendar import get_effective_trading_date, get_market_now
 from src.llm.backend_registry import (
     LOCAL_CLI_GENERATION_BACKEND_IDS,
     LITELLM_BACKEND_ID,
@@ -594,12 +594,16 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         Returns:
             MarketOverview: 市场概览数据对象
         """
-        now = (
-            get_market_now(self.region)
-            if self.region in ("tw", "us", "hk", "jp", "kr", "cn")
-            else datetime.now()
-        )
-        today = now.strftime('%Y-%m-%d')
+        if self.region == "us":
+            try:
+                eff_date = get_effective_trading_date("us")
+                today = eff_date.isoformat() if eff_date is not None else get_market_now("us").strftime('%Y-%m-%d')
+            except Exception:
+                today = get_market_now("us").strftime('%Y-%m-%d')
+        elif self.region in ("tw", "hk", "jp", "kr", "cn"):
+            today = get_market_now(self.region).strftime('%Y-%m-%d')
+        else:
+            today = datetime.now().strftime('%Y-%m-%d')
         overview = MarketOverview(date=today)
         
         # 1. 获取主要指数行情（按 region 切换 A 股/美股）

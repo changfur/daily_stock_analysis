@@ -346,7 +346,7 @@ jobs:
           ANSPIRE_API_KEYS: ${{ secrets.ANSPIRE_API_KEYS }} 
           ANSPIRE_LLM_MODEL: ${{ vars.ANSPIRE_LLM_MODEL || secrets.ANSPIRE_LLM_MODEL }}
           ANSPIRE_LLM_BASE_URL: ${{ vars.ANSPIRE_LLM_BASE_URL || secrets.ANSPIRE_LLM_BASE_URL }}
-          ANSPIRE_LLM_ENABLED: ${{ vars.ANSPIRE_LLM_ENABLED || secrets.ANSPIRE_LLM_ENABLED }}
+          ANSPIRE_LLM_ENABLED: ${{ vars.ANSPIRE_LLM_ENABLED || secrets.ANSPIRE_LLM_ENABLED || 'false' }}
           BOCHA_API_KEYS: ${{ secrets.BOCHA_API_KEYS }}
           TAVILY_API_KEYS: ${{ secrets.TAVILY_API_KEYS }}
           SERPAPI_API_KEYS: ${{ secrets.SERPAPI_API_KEYS }}
@@ -471,10 +471,9 @@ jobs:
           # 系统配置
           # ==========================================
           LOG_LEVEL: INFO
-          LOG_DEBUG_FILE_ENABLED: ${{ github.event.inputs.debug == 'true' && 'true' || 'false' }}
+          LOG_DEBUG_FILE_ENABLED: ${{ vars.LOG_DEBUG_FILE_ENABLED || 'false' }}
           STOCK_INDEX_REMOTE_UPDATE_ENABLED: "false"
           LITELLM_LOCAL_MODEL_COST_MAP: "True"
-          ANSPIRE_LLM_ENABLED: "false"
           MAX_WORKERS: ${{ vars.MAX_WORKERS || secrets.MAX_WORKERS || '1' }}
           PER_STOCK_TIMEOUT_SECONDS: ${{ vars.PER_STOCK_TIMEOUT_SECONDS || secrets.PER_STOCK_TIMEOUT_SECONDS }}
           # 筹码分布：默认 false（云端接口不稳定）；需启用时在 Settings → Variables 添加 ENABLE_CHIP_DISTRIBUTION=true

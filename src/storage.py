@@ -3534,6 +3534,17 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             
             return list(results)
     
+    def consume_price_drift_flag(self, code: str) -> bool:
+        """Return True once if save_daily_data pruned stale unadjusted rows for ``code``."""
+        drift_set = getattr(self, "_drift_pruned_codes", None)
+        if not drift_set:
+            return False
+        key = str(code)
+        if key in drift_set:
+            drift_set.discard(key)
+            return True
+        return False
+
     def save_daily_data(
         self, 
         df: pd.DataFrame, 
@@ -3661,7 +3672,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                         ).scalar_one_or_none()
                         if stored_close is not None and float(stored_close) > 0:
                             drift_ratio = abs(float(incoming_close) - float(stored_close)) / float(stored_close)
-                            if drift_ratio > 0.015:
+                            if drift_ratio > 0.003:
                                 deleted_stale = session.query(StockDaily).filter(
                                     and_(
                                         StockDaily.code == code,
@@ -3669,6 +3680,11 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                                     )
                                 ).delete(synchronize_session=False)
                                 if deleted_stale:
+                                    drift_set = getattr(self, "_drift_pruned_codes", None)
+                                    if drift_set is None:
+                                        drift_set = set()
+                                        self._drift_pruned_codes = drift_set
+                                    drift_set.add(str(code))
                                     logger.info(
                                         "Detected adjusted-price drift (%.2f%%) for %s at %s; pruned %d older unadjusted rows before %s",
                                         drift_ratio * 100.0,

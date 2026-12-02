@@ -126,6 +126,11 @@ class SkillOpinionPerformanceService:
                 and bucket.avg_directional_return_pct is not None
                 else None
             ),
+            "raw_avg_directional_return_pct": (
+                round(bucket.avg_directional_return_pct, 4)
+                if bucket.avg_directional_return_pct is not None
+                else None
+            ),
             "unable_rate_pct": (
                 round(bucket.unable / terminal_denominator * 100, 2)
                 if sample_sufficient and terminal_denominator

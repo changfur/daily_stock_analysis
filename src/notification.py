@@ -1752,7 +1752,7 @@ class NotificationService(
                     "",
                 ])
 
-        self._append_weekly_strategy_scorecard(report_lines, report_date, report_language)
+        self._append_weekly_strategy_scorecard(report_lines, report_date, report_language, results=results)
 
         # 底部（去除免责声明）
         report_lines.extend([
@@ -2699,6 +2699,12 @@ class NotificationService(
                     bars_by_code[str(code_v)].append((dt_v, c_val))
 
             # Deduplicate same-day reruns per (stock_code, skill_id, sample_date), keeping the latest record
+            from datetime import timezone as _dt_tz
+            from zoneinfo import ZoneInfo
+
+            _tz_ny = ZoneInfo("America/New_York")
+            _tz_tpe = ZoneInfo("Asia/Taipei")
+
             deduped_samples: Dict[Tuple[str, str, Any], Any] = {}
             for s in samples:
                 code_s = str(getattr(s, "stock_code", "") or "").strip()
@@ -2706,7 +2712,17 @@ class NotificationService(
                 ref_dt = getattr(s, "opinion_created_at", None) or getattr(s, "created_at", None)
                 if not code_s or not skill_id or ref_dt is None:
                     continue
-                sample_date = ref_dt.date() if hasattr(ref_dt, "date") else ref_dt
+                if isinstance(ref_dt, datetime):
+                    dt_utc = ref_dt.replace(tzinfo=_dt_tz.utc) if ref_dt.tzinfo is None else ref_dt.astimezone(_dt_tz.utc)
+                    upper_code = code_s.upper()
+                    if upper_code.endswith((".TW", ".TWO", ".HK", ".SH", ".SZ", ".SS", ".BJ")) or (
+                        upper_code.isdigit() and len(upper_code) in (5, 6)
+                    ):
+                        sample_date = dt_utc.astimezone(_tz_tpe).date()
+                    else:
+                        sample_date = dt_utc.astimezone(_tz_ny).date()
+                else:
+                    sample_date = ref_dt
                 deduped_samples[(code_s, skill_id, sample_date)] = s
 
             agg: Dict[Tuple[str, str], Dict[str, Any]] = {}
@@ -2787,10 +2803,14 @@ class NotificationService(
         *,
         force: bool = False,
         db_manager: Any = None,
+        results: Optional[List[AnalysisResult]] = None,
     ) -> None:
         """Append a compact Friday strategy win-rate scorecard across short (5d/10d) and medium/long (20d/60d) horizons."""
+        is_friday = False
+        parsed_report_date = None
         try:
-            is_friday = datetime.strptime(str(report_date)[:10], "%Y-%m-%d").weekday() == 4
+            parsed_report_date = datetime.strptime(str(report_date)[:10], "%Y-%m-%d").date()
+            is_friday = parsed_report_date.weekday() == 4
         except ValueError:
             try:
                 from zoneinfo import ZoneInfo
@@ -2798,6 +2818,18 @@ class NotificationService(
                 is_friday = datetime.now(ZoneInfo("Asia/Taipei")).weekday() == 4
             except Exception:
                 is_friday = False
+
+        # Saturday-morning Taipei run covers Friday's US market close: also emit the weekly scorecard
+        # when report_date falls on Saturday and the batch includes US equities.
+        if not is_friday and parsed_report_date is not None and parsed_report_date.weekday() == 5 and results:
+            has_us_equity = any(
+                "." not in str(getattr(r, "code", "") or "").strip()
+                and not str(getattr(r, "code", "") or "").strip().isdigit()
+                for r in results
+            )
+            if has_us_equity:
+                is_friday = True
+
         if not (force or is_friday):
             return
         try:
@@ -2841,6 +2873,8 @@ class NotificationService(
                 denom = hit + miss
                 hit_rate = f"{(hit / denom * 100.0):.1f}%" if denom > 0 else "N/A"
                 avg_ret = b.get("avg_directional_return_pct")
+                if avg_ret is None:
+                    avg_ret = b.get("raw_avg_directional_return_pct")
                 if avg_ret is None:
                     avg_ret = b.get("avg_return_pct")
                 avg_ret_txt = f"{float(avg_ret):+.2f}%" if isinstance(avg_ret, (int, float)) else "-"
@@ -2889,14 +2923,22 @@ class NotificationService(
 
         self._append_financial_summary(lines, blocks, labels)
         self._append_shareholder_return(lines, blocks, labels)
-        # Skip duplicate TW institutional shares table when chip_structure already renders the richer lots/trend summary
+        # Skip duplicate TW institutional shares table when chip_structure or chip_unavailable_reason
+        # already renders the richer lots/trend summary (normalize_chip_structure_availability moves
+        # offshore institutional summaries into chip_unavailable_reason and clears chip_structure).
         dash = getattr(result, "dashboard", None)
-        chip_struct = (
-            dash.get("data_perspective", {}).get("chip_structure", {})
+        data_persp = (
+            dash.get("data_perspective", {})
             if isinstance(dash, dict) and isinstance(dash.get("data_perspective"), dict)
             else {}
         )
-        chip_text = " ".join(str(v) for v in chip_struct.values() if v) if isinstance(chip_struct, dict) else ""
+        chip_struct = data_persp.get("chip_structure", {})
+        chip_vals = list(chip_struct.values()) if isinstance(chip_struct, dict) else []
+        chip_text = " ".join(
+            str(v)
+            for v in [*chip_vals, data_persp.get("chip_unavailable_reason", "")]
+            if v
+        )
         if not any(tok in chip_text for tok in ("三大法人", "3-Institutions")):
             self._append_institutional_flow(lines, blocks, labels)
         self._append_related_boards(lines, blocks, labels)
