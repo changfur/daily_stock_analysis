@@ -182,6 +182,30 @@ class StockDaily(Base):
         }
 
 
+class TwTdccWeekly(Base):
+    """Taiwan TDCC weekly big-holder distribution snapshot (400+ / 1000+ lots).
+
+    TDCC's open-data CSV only serves the latest single week, so storing one lightweight
+    row per (code, data_date) enables deterministic week-over-week (WoW) delta tracking
+    across scheduled runs.
+    """
+
+    __tablename__ = 'tw_tdcc_weekly'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    code = Column(String(16), nullable=False, index=True)
+    data_date = Column(String(10), nullable=False, index=True)
+    pct_400_plus = Column(Float, nullable=False)
+    pct_1000_plus = Column(Float, nullable=False)
+    total_holders = Column(Integer, nullable=True)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+    __table_args__ = (
+        UniqueConstraint('code', 'data_date', name='uix_tw_tdcc_code_date'),
+        Index('ix_tw_tdcc_code_date', 'code', 'data_date'),
+    )
+
+
 class NewsIntel(Base):
     """
     新闻情报数据模型
@@ -4821,6 +4845,100 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             }
             for r in rows
         ]
+
+    def upsert_and_get_tdcc_wow(
+        self,
+        code: str,
+        tdcc_data: Optional[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        """Persist weekly TDCC 400+/1000+ lot snapshot and compute WoW delta against prior week.
+
+        Fail-open: any DB error returns a copy of ``tdcc_data`` without WoW fields.
+        """
+        if not isinstance(tdcc_data, dict) or not tdcc_data:
+            return None
+        enriched = dict(tdcc_data)
+        data_date = str(tdcc_data.get("date_iso") or "").strip()[:10]
+        if not data_date:
+            raw_d = str(tdcc_data.get("date") or "").strip()
+            if len(raw_d) == 8 and raw_d.isdigit():
+                data_date = f"{raw_d[:4]}-{raw_d[4:6]}-{raw_d[6:8]}"
+        pct_400 = tdcc_data.get("pct_400_plus")
+        pct_1000 = tdcc_data.get("pct_1000_plus")
+        if not code or len(data_date) != 10 or pct_400 is None or pct_1000 is None:
+            return enriched
+
+        norm_code = str(code).strip().upper()
+        total_holders = tdcc_data.get("total_holders")
+        total_holders_int = int(total_holders) if total_holders is not None else None
+
+        try:
+            def _write_and_query(session: Session) -> Optional[Dict[str, Any]]:
+                existing = (
+                    session.query(TwTdccWeekly)
+                    .filter(
+                        TwTdccWeekly.code == norm_code,
+                        TwTdccWeekly.data_date == data_date,
+                    )
+                    .first()
+                )
+                if existing is None:
+                    session.add(
+                        TwTdccWeekly(
+                            code=norm_code,
+                            data_date=data_date,
+                            pct_400_plus=float(pct_400),
+                            pct_1000_plus=float(pct_1000),
+                            total_holders=total_holders_int,
+                            updated_at=datetime.now(),
+                        )
+                    )
+                else:
+                    existing.pct_400_plus = float(pct_400)
+                    existing.pct_1000_plus = float(pct_1000)
+                    existing.total_holders = total_holders_int
+                    existing.updated_at = datetime.now()
+                session.flush()
+
+                prev = (
+                    session.query(TwTdccWeekly)
+                    .filter(
+                        TwTdccWeekly.code == norm_code,
+                        TwTdccWeekly.data_date < data_date,
+                    )
+                    .order_by(desc(TwTdccWeekly.data_date))
+                    .first()
+                )
+                if prev is None:
+                    return None
+                return {
+                    "prev_date": prev.data_date,
+                    "prev_pct_400_plus": float(prev.pct_400_plus),
+                    "prev_pct_1000_plus": float(prev.pct_1000_plus),
+                    "prev_total_holders": prev.total_holders,
+                }
+
+            prev_snapshot = self._run_write_transaction(
+                "upsert_and_get_tdcc_wow", _write_and_query
+            )
+            if isinstance(prev_snapshot, dict):
+                enriched["prev_date"] = prev_snapshot["prev_date"]
+                enriched["wow_400_pp"] = round(
+                    float(pct_400) - prev_snapshot["prev_pct_400_plus"], 2
+                )
+                enriched["wow_1000_pp"] = round(
+                    float(pct_1000) - prev_snapshot["prev_pct_1000_plus"], 2
+                )
+                if (
+                    total_holders_int is not None
+                    and prev_snapshot.get("prev_total_holders") is not None
+                ):
+                    enriched["wow_holders"] = total_holders_int - int(
+                        prev_snapshot["prev_total_holders"]
+                    )
+        except Exception as exc:
+            logger.debug("[tw-tdcc] sqlite WoW snapshot skipped for %s: %s", norm_code, exc)
+        return enriched
 
 
 # 便捷函数

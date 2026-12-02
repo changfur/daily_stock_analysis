@@ -781,6 +781,8 @@ class StockAnalysisPipeline:
             tw_institutional_trend = None
             tw_margin_trend = None
             tw_monthly_revenue = None
+            tw_tdcc_distribution = None
+            tw_sbl_short = None
             if not is_index and get_market_for_stock(normalize_stock_code(code)) == "tw":
                 try:
                     tw_fetcher = getattr(self.fetcher_manager, "_tw_institutional_fetcher", None)
@@ -803,6 +805,21 @@ class StockAnalysisPipeline:
                         )
                     tw_institutional_trend = tw_fetcher.get_institutional_trend(code, days=5)
                     tw_margin_trend = tw_fetcher.get_margin_trend(code, days=5)
+                    try:
+                        tw_sbl_short = tw_fetcher.get_sbl_short_balance(code)
+                        if tw_sbl_short:
+                            logger.info(
+                                "[tw-sbl] %s(%s) sbl_bal=%d(%+d) lots sell=%d ret=%d date=%s",
+                                log_stock_name,
+                                code,
+                                tw_sbl_short.get("sbl_balance_lots", 0),
+                                tw_sbl_short.get("sbl_net_change_lots", 0),
+                                tw_sbl_short.get("sbl_sell_lots", 0),
+                                tw_sbl_short.get("sbl_return_lots", 0),
+                                tw_sbl_short.get("date_iso") or tw_sbl_short.get("date", "unknown"),
+                            )
+                    except Exception as e:
+                        logger.debug("[tw-sbl] %s(%s) fetch skipped: %s", log_stock_name, code, e)
                     if not SearchService.is_index_or_etf(code, stock_name):
                         tw_monthly_revenue = tw_fetcher.get_monthly_revenue(code)
                         if tw_monthly_revenue:
@@ -815,6 +832,26 @@ class StockAnalysisPipeline:
                                 tw_monthly_revenue.get("mom_pct"),
                                 tw_monthly_revenue.get("yoy_pct"),
                             )
+                        try:
+                            tw_tdcc_raw = tw_fetcher.get_tdcc_distribution(code)
+                            if tw_tdcc_raw:
+                                tw_tdcc_distribution = (
+                                    self.db.upsert_and_get_tdcc_wow(normalize_stock_code(code), tw_tdcc_raw)
+                                    if getattr(self, "db", None) is not None
+                                    else tw_tdcc_raw
+                                )
+                                logger.info(
+                                    "[tw-tdcc] %s(%s) date=%s >=400=%.2f%%(wow=%s) >=1000=%.2f%%(wow=%s)",
+                                    log_stock_name,
+                                    code,
+                                    tw_tdcc_distribution.get("date_iso") or tw_tdcc_distribution.get("date"),
+                                    tw_tdcc_distribution.get("pct_400_plus", 0.0),
+                                    tw_tdcc_distribution.get("wow_400_pp"),
+                                    tw_tdcc_distribution.get("pct_1000_plus", 0.0),
+                                    tw_tdcc_distribution.get("wow_1000_pp"),
+                                )
+                        except Exception as e:
+                            logger.debug("[tw-tdcc] %s(%s) fetch skipped: %s", log_stock_name, code, e)
                 except Exception as e:
                     logger.warning("[tw-margin] %s(%s) fetch failed: %s", log_stock_name, code, e)
 
@@ -1146,6 +1183,8 @@ class StockAnalysisPipeline:
                 tw_institutional_trend=tw_institutional_trend,
                 tw_margin_trend=tw_margin_trend,
                 tw_monthly_revenue=tw_monthly_revenue,
+                tw_tdcc_distribution=tw_tdcc_distribution,
+                tw_sbl_short=tw_sbl_short,
                 adr_premium=adr_premium,
                 relative_strength=relative_strength,
                 weekly_trend=weekly_trend,
@@ -1294,6 +1333,11 @@ class StockAnalysisPipeline:
                     if not isinstance(result.dashboard, dict):
                         result.dashboard = {}
                     result.dashboard["user_holding"] = dict(uh_ctx)
+                ts_ctx = enhanced_context.get("trailing_stop") if isinstance(enhanced_context, dict) else None
+                if isinstance(ts_ctx, dict) and ts_ctx.get("stop_price"):
+                    if not isinstance(result.dashboard, dict):
+                        result.dashboard = {}
+                    result.dashboard["trailing_stop"] = dict(ts_ctx)
                 fill_price_position_if_needed(result, trend_result, realtime_quote)
                 action_source_advice = getattr(result, "operation_advice", None)
                 stabilize_decision_with_structure(result, trend_result, fundamental_context)
@@ -1430,6 +1474,8 @@ class StockAnalysisPipeline:
         tw_institutional_trend: Optional[Dict[str, Any]] = None,
         tw_margin_trend: Optional[Dict[str, Any]] = None,
         tw_monthly_revenue: Optional[Dict[str, Any]] = None,
+        tw_tdcc_distribution: Optional[Dict[str, Any]] = None,
+        tw_sbl_short: Optional[Dict[str, Any]] = None,
         adr_premium: Optional[Dict[str, Any]] = None,
         relative_strength: Optional[Dict[str, Any]] = None,
         weekly_trend: Optional[Dict[str, Any]] = None,
@@ -1468,6 +1514,10 @@ class StockAnalysisPipeline:
             enhanced["tw_margin_trend"] = dict(tw_margin_trend)
         if isinstance(tw_monthly_revenue, dict) and tw_monthly_revenue:
             enhanced["tw_monthly_revenue"] = dict(tw_monthly_revenue)
+        if isinstance(tw_tdcc_distribution, dict) and tw_tdcc_distribution:
+            enhanced["tw_tdcc_distribution"] = dict(tw_tdcc_distribution)
+        if isinstance(tw_sbl_short, dict) and tw_sbl_short:
+            enhanced["tw_sbl_short"] = dict(tw_sbl_short)
         if isinstance(adr_premium, dict) and adr_premium:
             enhanced["adr_premium"] = dict(adr_premium)
         if isinstance(relative_strength, dict) and relative_strength:
@@ -1545,6 +1595,9 @@ class StockAnalysisPipeline:
         if trend_result:
             macd_status_obj = getattr(trend_result, 'macd_status', None)
             rsi_status_obj = getattr(trend_result, 'rsi_status', None)
+            high_20d = float(getattr(trend_result, 'high_20d', 0.0) or 0.0)
+            chandelier_stop = float(getattr(trend_result, 'chandelier_stop', 0.0) or 0.0)
+            atr_14_val = float(getattr(trend_result, 'atr_14', 0.0) or 0.0)
             enhanced['trend_analysis'] = {
                 'trend_status': trend_result.trend_status.value,
                 'ma_alignment': trend_result.ma_alignment,
@@ -1568,10 +1621,23 @@ class StockAnalysisPipeline:
                 'rsi_24': getattr(trend_result, 'rsi_24', 0.0) or 0.0,
                 'rsi_status': getattr(rsi_status_obj, 'value', rsi_status_obj) or '',
                 'rsi_signal': getattr(trend_result, 'rsi_signal', '') or '',
-                'atr_14': getattr(trend_result, 'atr_14', 0.0) or 0.0,
+                'atr_14': atr_14_val,
                 'atr_pct': getattr(trend_result, 'atr_pct', 0.0) or 0.0,
+                'high_20d': high_20d,
+                'chandelier_stop': chandelier_stop,
                 'history_bars_count': getattr(trend_result, 'history_bars_count', 0) or 0,
             }
+            ref_px = spot_px if (spot_px is not None and spot_px > 0) else float(getattr(trend_result, 'current_price', 0.0) or 0.0)
+            if chandelier_stop > 0 and high_20d > 0 and ref_px > 0:
+                enhanced["trailing_stop"] = {
+                    "method": "chandelier_20d_2.5atr",
+                    "high_20d": round(high_20d, 2),
+                    "atr_14": round(atr_14_val, 2),
+                    "stop_price": round(chandelier_stop, 2),
+                    "current_price": round(ref_px, 2),
+                    "distance_pct": round((chandelier_stop - ref_px) / ref_px * 100.0, 2),
+                    "is_triggered": bool(ref_px <= chandelier_stop),
+                }
 
         # Issue #234：盘中分析使用实时 OHLC 与趋势 MA 覆盖 today。
         # 防护条件：trend_result.ma5 > 0 表示 MA 计算已成功且数据量充足。

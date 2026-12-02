@@ -1423,8 +1423,11 @@ class NotificationService(
         self._append_market_status_line(report_lines, results, report_language)
 
         # === 新增：15 秒重点异动导读（仅在有信号翻倍/大幅评分跳动/事件倒数/触发价位时渲染）===
+        highlight_codes: set[str] = set()
         if results:
-            self._append_actionable_highlights(report_lines, sorted_results, history_by_code, report_language)
+            highlight_codes = self._append_actionable_highlights(
+                report_lines, sorted_results, history_by_code, report_language
+            )
 
         # === 新增：分析结果摘要 (Issue #112) ===
         if results:
@@ -1454,7 +1457,27 @@ class NotificationService(
 
         # 逐个股票的决策仪表盘（Issue #262: summary_only 时跳过详情）
         if not self._report_summary_only:
-            for result in sorted_results:
+            compact_enabled = bool(
+                getattr(
+                    getattr(self, "_config", None),
+                    "report_compact_unchanged",
+                    getattr(config, "report_compact_unchanged", False),
+                )
+            )
+            full_results: List[AnalysisResult] = []
+            compact_results: List[AnalysisResult] = []
+            for r in sorted_results:
+                if compact_enabled and len(sorted_results) > 1 and self._should_collapse_unchanged_stock(
+                    r,
+                    history_by_code=history_by_code,
+                    highlight_codes=highlight_codes,
+                    report_language=report_language,
+                ):
+                    compact_results.append(r)
+                else:
+                    full_results.append(r)
+
+            for result in full_results:
                 signal_text, signal_emoji, signal_tag = self._get_signal_level(result)
                 dashboard = result.dashboard if hasattr(result, 'dashboard') and result.dashboard else {}
 
@@ -1515,6 +1538,7 @@ class NotificationService(
                     "",
                 ])
                 self._append_user_holding_callout(report_lines, dashboard, report_language)
+                self._append_trailing_stop_callout(report_lines, dashboard, report_language)
                 # 持仓分类建议（若已配置 MY_HOLDINGS，仅显示当前持股对应的持仓/空仓建议以减少干扰）
                 if pos_advice:
                     uh = dashboard.get('user_holding') if isinstance(dashboard, dict) else None
@@ -1801,6 +1825,15 @@ class NotificationService(
                     "---",
                     "",
                 ])
+
+            if compact_results:
+                self._append_compact_unchanged_section(
+                    report_lines,
+                    compact_results,
+                    history_by_code=history_by_code,
+                    labels=labels,
+                    report_language=report_language,
+                )
 
         self._append_weekly_strategy_scorecard(report_lines, report_date, report_language, results=results)
 
@@ -2199,6 +2232,8 @@ class NotificationService(
                 f"**{signal_text}**: {one_sentence}",
                 "",
             ])
+        self._append_user_holding_callout(lines, dashboard, report_language)
+        self._append_trailing_stop_callout(lines, dashboard, report_language)
 
         # 重要信息（舆情+基本面）
         info_added = False
@@ -2572,12 +2607,13 @@ class NotificationService(
         results: List[AnalysisResult],
         history_by_code: Dict[str, List[Dict[str, Any]]],
         report_language: str,
-    ) -> None:
-        """Append a compact 15-second highlights block for notable changes/events only."""
+    ) -> set[str]:
+        """Append a compact 15-second highlights block and return highlighted stock codes."""
         if not results:
-            return
+            return set()
         en = report_language == "en"
         highlights: List[str] = []
+        highlighted_codes: set[str] = set()
         for r in results:
             tags: List[str] = []
             display_name = self._get_display_name(r, report_language)
@@ -2669,12 +2705,24 @@ class NotificationService(
                         else f"持仓浮盈亏 {pnl:+.1f}%"
                     )
 
+            ts = dash.get("trailing_stop") if isinstance(dash.get("trailing_stop"), dict) else None
+            if uh and uh.get("is_held") and isinstance(ts, dict) and ts.get("is_triggered") and ts.get("stop_price"):
+                ts_px = float(ts["stop_price"])
+                cur_val = float(ts.get("current_price") or curr_px or 0.0)
+                if cur_val > 0:
+                    tags.append(
+                        f"Below trailing stop ({cur_val:.2f} vs {ts_px:.2f})"
+                        if en
+                        else f"跌破移动停利参考（现价 {cur_val:.2f} / 参考 {ts_px:.2f}）"
+                    )
+
             if tags:
+                highlighted_codes.add(r.code)
                 sep = " | " if en else "；"
                 highlights.append(f"- **{display_name}({r.code})**：{sep.join(tags)}")
 
         if not highlights:
-            return
+            return highlighted_codes
         heading = "## 🔔 Key Actionable Highlights" if en else "## 🔔 今日重点异动"
         lines.extend([
             "",
@@ -2683,6 +2731,7 @@ class NotificationService(
             *highlights[:8],
             "",
         ])
+        return highlighted_codes
 
     @staticmethod
     def _append_user_holding_callout(
@@ -2712,6 +2761,183 @@ class NotificationService(
                 f"💼 **我的持仓**：成本 {avg_cost:.2f}｜现价 {curr_txt}｜未实现损益 **{pnl_txt}**{shares_txt}",
                 "",
             ])
+
+    @staticmethod
+    def _append_trailing_stop_callout(
+        lines: List[str],
+        dashboard: Dict[str, Any],
+        report_language: str,
+    ) -> None:
+        """Render a concise 1-line volatility-based trailing stop reference for held or bullish stocks."""
+        if not isinstance(dashboard, dict):
+            return
+        ts = dashboard.get("trailing_stop")
+        if not isinstance(ts, dict) or not ts.get("stop_price"):
+            return
+        uh = dashboard.get("user_holding") if isinstance(dashboard.get("user_holding"), dict) else None
+        is_held = bool(uh and uh.get("is_held"))
+        data_persp = dashboard.get("data_perspective") if isinstance(dashboard.get("data_perspective"), dict) else {}
+        trend_data = data_persp.get("trend_status") if isinstance(data_persp.get("trend_status"), dict) else {}
+        is_bullish = bool(trend_data.get("is_bullish"))
+        is_triggered = bool(ts.get("is_triggered"))
+
+        # Show always for held positions; for watchlist stocks only when in an active uptrend above the stop.
+        if not is_held and (not is_bullish or is_triggered):
+            return
+
+        stop_px = float(ts["stop_price"])
+        high_20d = ts.get("high_20d")
+        curr_px = ts.get("current_price")
+        dist_pct = ts.get("distance_pct")
+        dist_txt = f"{float(dist_pct):+.1f}%" if dist_pct is not None else ""
+        avg_cost = float(uh["avg_cost"]) if (is_held and uh and uh.get("avg_cost")) else None
+
+        if report_language == "en":
+            if is_triggered:
+                curr_txt = f"{float(curr_px):.2f}" if curr_px is not None else "N/A"
+                lines.extend([
+                    f"🛡️ **Trailing Profit Stop Ref**: **{stop_px:.2f}** (20d High {float(high_20d):.2f} volatility stop) | ⚠️ Price {curr_txt} below stop ({dist_txt})",
+                    "",
+                ])
+            elif avg_cost is not None and stop_px > avg_cost:
+                lines.extend([
+                    f"🛡️ **Trailing Profit Stop Ref**: **{stop_px:.2f}** ({dist_txt} vs price, above cost {avg_cost:.2f} — locks in gains)",
+                    "",
+                ])
+            else:
+                lines.extend([
+                    f"🛡️ **Trailing Profit Stop Ref**: **{stop_px:.2f}** (20d High {float(high_20d):.2f} volatility cushion, {dist_txt} vs price)",
+                    "",
+                ])
+        else:
+            if is_triggered:
+                curr_txt = f"{float(curr_px):.2f}" if curr_px is not None else "N/A"
+                lines.extend([
+                    f"🛡️ **移动停利参考**：**{stop_px:.2f}**（20日高点 {float(high_20d):.2f} 波动保护）｜⚠️ 现价 {curr_txt} 已跌破参考线（{dist_txt}）",
+                    "",
+                ])
+            elif avg_cost is not None and stop_px > avg_cost:
+                lines.extend([
+                    f"🛡️ **移动停利参考**：**{stop_px:.2f}**（距现价 {dist_txt}，高于成本 {avg_cost:.2f}，可锁定浮盈）",
+                    "",
+                ])
+            else:
+                lines.extend([
+                    f"🛡️ **移动停利参考**：**{stop_px:.2f}**（20日高点 {float(high_20d):.2f} 下方波动保护，距现价 {dist_txt}）",
+                    "",
+                ])
+
+    def _should_collapse_unchanged_stock(
+        self,
+        result: AnalysisResult,
+        *,
+        history_by_code: Dict[str, List[Dict[str, Any]]],
+        highlight_codes: set[str],
+        report_language: str,
+    ) -> bool:
+        """Return True when a non-held watchlist stock has no material change vs prior run."""
+        # Never collapse buy/sell decisions
+        decision_bucket = display_decision_type_for_result(
+            result, report_language=report_language
+        )
+        if decision_bucket in ("buy", "sell"):
+            return False
+
+        # Never collapse currently held MY_HOLDINGS stocks
+        dash = result.dashboard if isinstance(getattr(result, "dashboard", None), dict) else {}
+        uh = dash.get("user_holding") if isinstance(dash.get("user_holding"), dict) else None
+        if uh and uh.get("is_held"):
+            return False
+
+        # Never collapse stocks flagged in today's actionable highlights
+        if result.code in highlight_codes:
+            return False
+
+        # Only collapse once at least one prior run exists confirming stability
+        hist_items = history_by_code.get(result.code) or []
+        return bool(hist_items and isinstance(hist_items[0], dict))
+
+    def _append_compact_unchanged_section(
+        self,
+        lines: List[str],
+        compact_results: List[AnalysisResult],
+        *,
+        history_by_code: Dict[str, List[Dict[str, Any]]],
+        labels: Dict[str, str],
+        report_language: str,
+    ) -> None:
+        """Render quiet non-held watchlist stocks as 1-line summary cards."""
+        if not compact_results:
+            return
+        en = report_language == "en"
+        if en:
+            lines.extend([
+                "## 📋 Unchanged Watchlist (Compact Summary)",
+                "",
+                "> Non-held watchlist stocks with no material score/signal change vs the prior run (held positions, buy/sell signals, and highlighted movers retain full analysis):",
+                "",
+            ])
+        else:
+            lines.extend([
+                "## 📋 无明显异动标的（精简摘要）",
+                "",
+                "> 以下非持仓观望标的较前次评分与信号无明显变化，已折叠为单行摘要（持仓股、买卖信号与异动标的均保留完整分析）：",
+                "",
+            ])
+
+        for r in compact_results:
+            signal_text, signal_emoji, _ = self._get_signal_level(r)
+            display_name = self._get_display_name(r, report_language)
+            dash = r.dashboard if isinstance(getattr(r, "dashboard", None), dict) else {}
+            core = dash.get("core_conclusion") if isinstance(dash.get("core_conclusion"), dict) else {}
+            sniper = (
+                dash.get("battle_plan", {}).get("sniper_points", {})
+                if isinstance(dash.get("battle_plan"), dict)
+                else {}
+            )
+
+            score_txt = f"{r.sentiment_score}"
+            hist_items = history_by_code.get(r.code) or []
+            if hist_items and isinstance(hist_items[0], dict):
+                prev_score = hist_items[0].get("sentiment_score")
+                if isinstance(prev_score, (int, float)) and isinstance(r.sentiment_score, (int, float)):
+                    diff = int(r.sentiment_score) - int(prev_score)
+                    delta_str = f"{diff:+d}" if diff != 0 else "0"
+                    score_txt = f"{int(r.sentiment_score)}, {delta_str}" if en else f"{int(r.sentiment_score)}分，{delta_str}"
+                elif not en:
+                    score_txt = f"{r.sentiment_score}分"
+            elif not en:
+                score_txt = f"{r.sentiment_score}分"
+
+            curr_px = self._extract_first_price_number(getattr(r, "current_price", None))
+            if curr_px is None and isinstance(dash.get("data_perspective"), dict):
+                curr_px = self._extract_first_price_number(
+                    (dash["data_perspective"].get("price_position") or {}).get("current_price")
+                )
+
+            meta_parts: List[str] = [f"{signal_text} ({score_txt})" if en else f"{signal_text}（{score_txt}）"]
+            if curr_px is not None:
+                meta_parts.append(f"Price {curr_px:.2f}" if en else f"现价 {curr_px:.2f}")
+
+            if isinstance(sniper, dict):
+                ideal_px = self._extract_first_price_number(sniper.get("ideal_buy"))
+                stop_px = self._extract_first_price_number(sniper.get("stop_loss"))
+                pt_parts: List[str] = []
+                if ideal_px is not None:
+                    pt_parts.append(f"Buy {ideal_px:.2f}" if en else f"买点 {ideal_px:.2f}")
+                if stop_px is not None:
+                    pt_parts.append(f"Stop {stop_px:.2f}" if en else f"止损 {stop_px:.2f}")
+                if pt_parts:
+                    meta_parts.append(" / ".join(pt_parts))
+
+            one_sent = str(core.get("one_sentence") or r.analysis_summary or "").strip().replace("\n", " ")
+            if len(one_sent) > 90:
+                one_sent = one_sent[:87].rstrip() + "..."
+            sep = " | " if en else "｜"
+            tail = f" — {one_sent}" if one_sent else ""
+            lines.append(f"- {signal_emoji} **{display_name} ({r.code})**{sep}{sep.join(meta_parts)}{tail}")
+
+        lines.extend(["", "---", ""])
 
     @staticmethod
     def _compute_long_horizon_skill_buckets(

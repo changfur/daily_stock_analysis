@@ -1087,6 +1087,40 @@ def build_offshore_chip_summary(
                 f"融资 {m_bal:,d}张({m_chg:+,d}) / 融券 {s_bal:,d}张({s_chg:+,d}){ratio_txt}"
             )
 
+    tw_tdcc = context.get("tw_tdcc_distribution")
+    if (
+        isinstance(tw_tdcc, dict)
+        and tw_tdcc.get("pct_400_plus") is not None
+        and tw_tdcc.get("pct_1000_plus") is not None
+    ):
+        p400 = float(tw_tdcc["pct_400_plus"])
+        p1000 = float(tw_tdcc["pct_1000_plus"])
+        wow1000 = tw_tdcc.get("wow_1000_pp")
+        wow400 = tw_tdcc.get("wow_400_pp")
+        if english:
+            wow_txt = (
+                f", WoW {float(wow1000):+.2f}pp"
+                if wow1000 is not None
+                else (f", 400+ WoW {float(wow400):+.2f}pp" if wow400 is not None else "")
+            )
+            parts.append(f"1000+ lot holders {p1000:.2f}% (400+ lots {p400:.2f}%{wow_txt})")
+        else:
+            wow_txt = (
+                f"，千张周变动 {float(wow1000):+.2f}pp"
+                if wow1000 is not None
+                else (f"，400张+周变动 {float(wow400):+.2f}pp" if wow400 is not None else "")
+            )
+            parts.append(f"千张大户 {p1000:.2f}%（400张+ {p400:.2f}%{wow_txt}）")
+
+    tw_sbl = context.get("tw_sbl_short")
+    if isinstance(tw_sbl, dict) and tw_sbl.get("sbl_balance_lots") is not None:
+        sbl_bal = int(tw_sbl["sbl_balance_lots"])
+        sbl_chg = int(tw_sbl.get("sbl_net_change_lots") or 0)
+        if english:
+            parts.append(f"SBL Short {sbl_bal:,d} lots ({sbl_chg:+,d})")
+        else:
+            parts.append(f"借券卖出余额 {sbl_bal:,d}张({sbl_chg:+,d})")
+
     if not parts:
         rt = context.get("realtime")
         ownership = rt.get("ownership") if isinstance(rt, dict) else None
@@ -5754,16 +5788,32 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 shares = user_holding.get("shares")
                 shares_txt = f", {shares:g} shares" if (shares and english) else (f"，持有 {shares:g} 股" if shares else "")
                 pnl_txt = f"{pnl_pct:+.2f}%" if pnl_pct is not None else "N/A"
+                ts_info = context.get("trailing_stop") if isinstance(context, dict) else None
+                ts_stop = (
+                    float(ts_info["stop_price"])
+                    if isinstance(ts_info, dict) and ts_info.get("stop_price")
+                    else None
+                )
                 if english:
+                    ts_line = (
+                        f"\n- Trailing Stop Reference: **{ts_stop:.2f}** (20d high minus 2.5x ATR; use as profit-protection anchor in plain language if appropriate)"
+                        if ts_stop
+                        else ""
+                    )
                     prompt += f"""
 ### User Portfolio Position Context
-- Status: **Currently Held** (avg cost: {avg_cost:.2f}{shares_txt}, unrealized P/L: {pnl_txt})
+- Status: **Currently Held** (avg cost: {avg_cost:.2f}{shares_txt}, unrealized P/L: {pnl_txt}){ts_line}
 - Guidance: Tailor `one_sentence`, `has_position`, and `risk_control` directly to this real cost basis (e.g. concrete trailing profit-protection price if in profit, or concrete stop-loss / staged add plan if underwater).
 """
                 else:
+                    ts_line = (
+                        f"\n- 移动停利参考价：**{ts_stop:.2f}**（按近20日高点回落 2.5×ATR 测算，若已有浮盈可结合成本作为利润保护参考，正文用白话写出具体价位）"
+                        if ts_stop
+                        else ""
+                    )
                     prompt += f"""
 ### 个人持仓成本参考（用户真实持仓）
-- 状态：**已持股**（平均成本：{avg_cost:.2f}{shares_txt}，当前未实现损益：{pnl_txt}）
+- 状态：**已持股**（平均成本：{avg_cost:.2f}{shares_txt}，当前未实现损益：{pnl_txt}）{ts_line}
 - 建议要求：请让「一句话决策」「持仓者建议」与「风控策略」直接贴合用户真实成本价（若已有明显浮盈，请明确给出具体的移动停利/利润保护价位；若处于浮亏，请给出具体的止损离场价或分批摊平条件，避免泛泛而谈）。
 """
             else:
@@ -6024,6 +6074,94 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 {margin_trend_rows}| 资料日期 | {m_date_display_zh} | 来源 {m_src} |
 """
 
+        # 添加台股集保大户持股分布（TDCC 每周更新，400张/1000张+大户与周变动）
+        tw_tdcc = context.get("tw_tdcc_distribution") if isinstance(context, dict) else None
+        has_tw_tdcc = bool(
+            isinstance(tw_tdcc, dict)
+            and tw_tdcc.get("pct_400_plus") is not None
+            and tw_tdcc.get("pct_1000_plus") is not None
+        )
+        if has_tw_tdcc:
+            p400 = float(tw_tdcc["pct_400_plus"])
+            p1000 = float(tw_tdcc["pct_1000_plus"])
+            wow400 = tw_tdcc.get("wow_400_pp")
+            wow1000 = tw_tdcc.get("wow_1000_pp")
+            holders_tot = tw_tdcc.get("total_holders")
+            wow_holders = tw_tdcc.get("wow_holders")
+            tdcc_dt = tw_tdcc.get("date_iso") or tw_tdcc.get("date") or "N/A"
+            prev_dt = tw_tdcc.get("prev_date")
+            if english:
+                w400_txt = f" (WoW {float(wow400):+.2f}pp vs {prev_dt})" if wow400 is not None else " (baseline snapshot; WoW delta starts next week)"
+                w1000_txt = f" (WoW {float(wow1000):+.2f}pp vs {prev_dt})" if wow1000 is not None else " (baseline snapshot)"
+                h_txt = f"{int(holders_tot):,d}" if holders_tot is not None else "N/A"
+                if holders_tot is not None and wow_holders is not None:
+                    h_txt += f" ({int(wow_holders):+,d} WoW)"
+                prompt += f"""
+### TDCC Big-Holder Distribution (Taiwan Weekly Depository Data)
+| Metric | Value | Decision Meaning |
+|------|------|----------|
+| 1,000+ Lot Holders Ratio | {p1000:.2f}%{w1000_txt} | Core whale concentration; rising ratio signals institutional/major accumulation |
+| 400+ Lot Holders Ratio | {p400:.2f}%{w400_txt} | Broad large-holder share; compare with 1,000+ lots for mid-to-large fund flow |
+| Total Shareholders | {h_txt} | Rising big-holder share + falling retail count signals chip consolidation |
+| Data Date | {tdcc_dt} | Weekly TDCC release (source: TDCC-OpenData) |
+"""
+            else:
+                w400_txt = f"（较上周 {prev_dt} {float(wow400):+.2f}pp）" if wow400 is not None else "（首次记录基准，下周起自动计算周变动）"
+                w1000_txt = f"（较上周 {prev_dt} {float(wow1000):+.2f}pp）" if wow1000 is not None else "（首次记录基准）"
+                h_txt = f"{int(holders_tot):,d} 人" if holders_tot is not None else "N/A"
+                if holders_tot is not None and wow_holders is not None:
+                    h_txt += f"（周增减 {int(wow_holders):+,d} 人）"
+                prompt += f"""
+### 集保大户持股分布（台股每周筹码集中度）
+| 指标 | 数值 | 决策含义 |
+|------|------|----------|
+| 千张以上大户持股比 | {p1000:.2f}%{w1000_txt} | 核心主力/大股东筹码集中度，连续上升代表大户吸筹 |
+| 400 张以上大户持股比 | {p400:.2f}%{w400_txt} | 中大型主力持股动向（高价股常用 400 张衡量大户） |
+| 总股东人数 | {h_txt} | 大户占比升且总股东人数降，代表筹码由散户流向大户 |
+| 资料日期 | {tdcc_dt} | 集保结算所每周更新（来源 TDCC-OpenData） |
+"""
+
+        # 添加台股 TWSE TWT93U 借券卖出余额（法人实际已卖出空方压力，单位：张）
+        tw_sbl = context.get("tw_sbl_short") if isinstance(context, dict) else None
+        has_tw_sbl = bool(
+            isinstance(tw_sbl, dict)
+            and tw_sbl.get("sbl_balance_lots") is not None
+        )
+        if has_tw_sbl:
+            sbl_bal = int(tw_sbl["sbl_balance_lots"])
+            sbl_chg = int(tw_sbl.get("sbl_net_change_lots") or 0)
+            sbl_sell = int(tw_sbl.get("sbl_sell_lots") or 0)
+            sbl_ret = int(tw_sbl.get("sbl_return_lots") or 0)
+            sbl_date = str(tw_sbl.get("date_iso") or tw_sbl.get("date") or "N/A").strip()
+            if len(sbl_date) == 8 and sbl_date.isdigit():
+                sbl_date = f"{sbl_date[:4]}-{sbl_date[4:6]}-{sbl_date[6:8]}"
+            trade_date_norm_sbl = str(context.get("date") or "").strip()[:10]
+            sbl_is_lagged = bool(
+                len(sbl_date) == 10
+                and len(trade_date_norm_sbl) == 10
+                and sbl_date < trade_date_norm_sbl
+            )
+            sbl_dt_en = f"{sbl_date} (prior trading day T-1)" if sbl_is_lagged else sbl_date
+            sbl_dt_zh = f"{sbl_date}（前一交易日 T-1）" if sbl_is_lagged else sbl_date
+            if english:
+                prompt += f"""
+### Institutional SBL Short-Sale Balance (TWSE TWT93U, unit: lots)
+| Metric | Value | Decision Meaning |
+|------|------|----------|
+| SBL Short-Sale Balance (Daily Net) | {sbl_bal:,d} lots ({sbl_chg:+,d} lots) | Already-sold institutional short balance (distinct from retail margin short); rapid increase signals institutional short pressure or hedging |
+| Daily Sold / Returned | Sold {sbl_sell:,d} / Returned {sbl_ret:,d} lots | Heavy returns indicate institutional short covering |
+| Data Date | {sbl_dt_en} | Source TWSE-TWT93U (published after 22:30 Taipei time) |
+"""
+            else:
+                prompt += f"""
+### 借券卖出余额（台股法人空方压力，TWSE TWT93U，单位:张）
+| 指标 | 数值 | 决策含义 |
+|------|------|----------|
+| 借券卖出余额（日增减） | {sbl_bal:,d} 张（{sbl_chg:+,d} 张） | 法人实际已在市场卖出的借券空单（非单纯借入未卖），快速攀升代表法人放空或避险压力升温 |
+| 当日卖出 / 还券 | 卖出 {sbl_sell:,d} 张 / 还券 {sbl_ret:,d} 张 | 连续大幅还券代表法人空单回补 |
+| 资料日期 | {sbl_dt_zh} | 来源 TWSE-TWT93U（晚间 22:30 公布，午后报告通常为 T-1） |
+"""
+
         # 添加美股/海外机构持股与做空筹码（来自 yfinance ticker.info，无额外请求）
         rt_ownership = (
             context.get("realtime", {}).get("ownership")
@@ -6033,7 +6171,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         has_offshore_ownership = bool(
             isinstance(rt_ownership, dict)
             and any(v is not None for v in rt_ownership.values())
-            and not (has_tw_institution or has_tw_margin)
+            and not (has_tw_institution or has_tw_margin or has_tw_tdcc or has_tw_sbl)
         )
         if has_offshore_ownership:
             inst_pct = (
@@ -6108,16 +6246,16 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 | 70%筹码集中度 | {chip.get('concentration_70', 0):.2%} | |
 | 筹码状态 | {chip.get('chip_status', unknown_text)} | |
 """
-        elif has_tw_institution or has_tw_margin:
+        elif has_tw_institution or has_tw_margin or has_tw_tdcc or has_tw_sbl:
             if english:
                 prompt += """
 ### Chip Assessment Note
-> A-share CYQ chip distribution is not applicable to Taiwan equities. Base your chip analysis directly on the Three Major Institutional Investors and Margin & Short Trading tables above rather than treating chip signals as missing.
+> A-share CYQ chip distribution is not applicable to Taiwan equities. Base your chip analysis directly on the Taiwan institutional, margin/short, TDCC big-holder, and SBL short-sale tables above rather than treating chip signals as missing.
 """
             else:
                 prompt += """
 ### 筹码口径说明
-> 台股不适用 A 股 CYQ 筹码峰模型，请直接依据上方「三大法人动向」与「融资融券动向」分析筹码结构，勿将筹码判为缺失或不可用。
+> 台股不适用 A 股 CYQ 筹码峰模型，请直接依据上方「三大法人动向」「融资融券动向」「集保大户持股」与「借券卖出余额」分析筹码结构，勿将筹码判为缺失或不可用。
 """
         elif has_offshore_ownership:
             if english:
@@ -6300,6 +6438,19 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                     else f"1.5×ATR 止损缓冲约 {_stop_buf_15:.2f}，仅供内部测算止损距离，报告正文请直接写出具体止损价位"
                 )
                 _extra_trend_rows_zh.append(f"| ATR(14) 波动率 | {_atr_zh_val} | {_atr_zh_note} |")
+            _chandelier_stop = _safe_float(trend.get('chandelier_stop'), default=0.0)
+            _high_20d = _safe_float(trend.get('high_20d'), default=0.0)
+            if _chandelier_stop > 0 and _high_20d > 0:
+                _ts_ctx = context.get("trailing_stop") if isinstance(context, dict) else None
+                _ts_dist = _ts_ctx.get("distance_pct") if isinstance(_ts_ctx, dict) else None
+                _ts_dist_en = f" ({float(_ts_dist):+.1f}% vs price)" if _ts_dist is not None else ""
+                _ts_dist_zh = f"（距现价 {float(_ts_dist):+.1f}%）" if _ts_dist is not None else ""
+                _extra_trend_rows_en.append(
+                    f"| Trailing Profit Stop Ref | {_chandelier_stop:.2f}{_ts_dist_en} | Derived from 20d high ({_high_20d:.2f}) minus 2.5x ATR; internal reference for profit protection—output concrete price in plain language without formula jargon |"
+                )
+                _extra_trend_rows_zh.append(
+                    f"| 移动停利参考价 | {_chandelier_stop:.2f}{_ts_dist_zh} | 由近20日高点（{_high_20d:.2f}）回落 2.5×ATR 测算，供已有浮盈持仓锁定利润参考，正文请直接写出具体价位并用白话说明 |"
+                )
             _extra_rows_en_block = ("\n" + "\n".join(_extra_trend_rows_en)) if _extra_trend_rows_en else ""
             _extra_rows_zh_block = ("\n" + "\n".join(_extra_trend_rows_zh)) if _extra_trend_rows_zh else ""
 

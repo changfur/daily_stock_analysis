@@ -2584,8 +2584,345 @@ class TestAuditFixesRegression(unittest.TestCase):
         self.assertIn("策略胜率追踪", "\n".join(sat_lines))
 
 
+class TestP3TaiwanDeepChipAndDailyUx(unittest.TestCase):
+    """Regression and contract tests for P3-1 (TDCC + TWT93U SBL) and P3-4 (Chandelier stop + compact unchanged)."""
+
+    def test_tdcc_csv_parser_and_sqlite_wow_delta(self) -> None:
+        import tempfile
+        from data_provider.tw_institutional_fetcher import TwInstitutionalFetcher
+        from src.storage import DatabaseManager
+
+        sample_csv = (
+            "\ufeff資料日期,證券代號,持股分級,人數,股數,佔集保庫存數比例%\n"
+            "20261127,2330,1,450000,100000000,0.40\n"
+            "20261127,2330,12,120,58000000,1.25\n"
+            "20261127,2330,13,60,41000000,0.85\n"
+            "20261127,2330,14,45,39000000,0.90\n"
+            "20261127,2330,15,1520,22000000000,84.50\n"
+            "20261127,2330,16,0,1000,0.00\n"
+            "20261127,2330,17,1200000,25932000000,100.00\n"
+            "20261127,2454,1,10000,2000000,1.00\n"
+            "20261127,2454,15,300,1000000000,62.30\n"
+        )
+        parsed = TwInstitutionalFetcher._parse_tdcc_csv(sample_csv)
+        self.assertIn("2330", parsed)
+        tsmc = parsed["2330"]
+        self.assertEqual(tsmc["date_iso"], "2026-11-27")
+        self.assertAlmostEqual(tsmc["pct_400_plus"], 87.50, places=2)
+        self.assertAlmostEqual(tsmc["pct_1000_plus"], 84.50, places=2)
+        self.assertEqual(tsmc["total_holders"], 1200000)
+        self.assertEqual(parsed["2454"]["total_holders"], 10300)  # fallback sum when level 17 absent
+
+        # SQLite weekly snapshot WoW persistence
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = DatabaseManager(db_url=f"sqlite:///{tmpdir}/tdcc_wow.db")
+            w1 = db.upsert_and_get_tdcc_wow("2330.TW", tsmc)
+            self.assertNotIn("wow_1000_pp", w1)
+
+            w2_raw = {
+                **tsmc,
+                "date": "20261204",
+                "date_iso": "2026-12-04",
+                "pct_400_plus": 88.15,
+                "pct_1000_plus": 85.05,
+                "total_holders": 1192000,
+            }
+            w2 = db.upsert_and_get_tdcc_wow("2330.TW", w2_raw)
+            self.assertEqual(w2["prev_date"], "2026-11-27")
+            self.assertAlmostEqual(w2["wow_400_pp"], 0.65, places=2)
+            self.assertAlmostEqual(w2["wow_1000_pp"], 0.55, places=2)
+            self.assertEqual(w2["wow_holders"], -8000)
+
+            # Re-running same week stays idempotent and still compares against prior week
+            w2_again = db.upsert_and_get_tdcc_wow("2330.TW", w2_raw)
+            self.assertEqual(w2_again["prev_date"], "2026-11-27")
+            self.assertAlmostEqual(w2_again["wow_1000_pp"], 0.55, places=2)
+
+    def test_twse_twt93u_sbl_short_parser_and_fail_open(self) -> None:
+        from data_provider.tw_institutional_fetcher import TwInstitutionalFetcher
+
+        fields = [
+            "股票代號", "股票名稱",
+            "前日餘額", "賣出", "買進", "現券", "今日餘額", "次一營業日限額",
+            "前日餘額", "當日賣出", "當日還券", "當日調整", "當日餘額", "次一營業日可限額", "備註",
+        ]
+        payload = {
+            "stat": "OK",
+            "date": "20261201",
+            "tables": [
+                {
+                    "fields": fields,
+                    "data": [
+                        [
+                            "2330", "台積電",
+                            "500", "20", "10", "0", "510", "10000",
+                            "12,000,000", "850,000", "400,000", "0", "12,450,000", "50,000,000", "",
+                        ],
+                        [
+                            "合計", "",
+                            "500", "20", "10", "0", "510", "10000",
+                            "12,000,000", "850,000", "400,000", "0", "12,450,000", "50,000,000", "",
+                        ],
+                    ],
+                }
+            ],
+        }
+        parsed = TwInstitutionalFetcher._parse_twse_sbl_payload(payload, None)
+        self.assertIn("2330", parsed)
+        self.assertNotIn("合計", parsed)
+        rec = parsed["2330"]
+        self.assertEqual(rec["date_iso"], "2026-12-01")
+        # Must pick the 2nd 前日餘額 (借券賣出 12,000,000), NOT 融券 500
+        self.assertEqual(rec["sbl_prev_shares"], 12000000)
+        self.assertEqual(rec["sbl_balance_shares"], 12450000)
+        self.assertEqual(rec["sbl_balance_lots"], 12450)
+        self.assertEqual(rec["sbl_net_change_lots"], 450)
+        self.assertEqual(rec["sbl_sell_lots"], 850)
+        self.assertEqual(rec["sbl_return_lots"], 400)
+
+        fetcher = TwInstitutionalFetcher(min_request_interval=0.0)
+        self.assertIsNone(fetcher.get_sbl_short_balance("8299.TWO"))  # TPEx skipped cleanly
+
+    def test_bilingual_prompt_and_offshore_chip_summary_for_tdcc_sbl_and_trailing_stop(self) -> None:
+        import re
+        from src.analyzer import GeminiAnalyzer, build_offshore_chip_summary
+
+        ctx = {
+            "code": "2330.TW",
+            "stock_name": "台積電",
+            "date": "2026-12-02",
+            "today": {"close": 1080.0, "ma5": 1060.0, "ma10": 1045.0, "ma20": 1020.0, "volume": 35000000},
+            "yesterday": {"close": 1070.0},
+            "trend_analysis": {
+                "trend_status": "多头排列",
+                "ma_alignment": "MA5>MA10>MA20",
+                "trend_strength": 82,
+                "bias_ma5": 1.89,
+                "bias_ma10": 3.35,
+                "volume_status": "量能正常",
+                "volume_trend": "温和放量",
+                "atr_14": 24.0,
+                "atr_pct": 2.22,
+                "high_20d": 1100.0,
+                "chandelier_stop": 1040.0,
+            },
+            "trailing_stop": {
+                "method": "chandelier_20d_2.5atr",
+                "high_20d": 1100.0,
+                "atr_14": 24.0,
+                "stop_price": 1040.0,
+                "current_price": 1080.0,
+                "distance_pct": -3.70,
+                "is_triggered": False,
+            },
+            "user_holding": {
+                "configured": True,
+                "is_held": True,
+                "avg_cost": 980.0,
+                "current_price": 1080.0,
+                "unrealized_pnl_pct": 10.20,
+                "shares": None,
+            },
+            "tw_tdcc_distribution": {
+                "date_iso": "2026-11-27",
+                "prev_date": "2026-11-20",
+                "pct_400_plus": 88.15,
+                "pct_1000_plus": 85.05,
+                "wow_400_pp": 0.65,
+                "wow_1000_pp": 0.55,
+                "total_holders": 1192000,
+                "wow_holders": -8000,
+            },
+            "tw_sbl_short": {
+                "date_iso": "2026-12-01",
+                "sbl_balance_lots": 12450,
+                "sbl_net_change_lots": 450,
+                "sbl_sell_lots": 850,
+                "sbl_return_lots": 400,
+            },
+        }
+
+        zh_summary = build_offshore_chip_summary(ctx, "zh") or ""
+        en_summary = build_offshore_chip_summary(ctx, "en") or ""
+        self.assertIn("千张大户 85.05%", zh_summary)
+        self.assertIn("+0.55pp", zh_summary)
+        self.assertIn("借券卖出余额 12,450张(+450)", zh_summary)
+        self.assertIn("1000+ lot holders 85.05%", en_summary)
+        self.assertIn("SBL Short 12,450 lots (+450)", en_summary)
+
+        analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
+        zh_prompt = analyzer._format_prompt({**ctx, "report_language": "zh"}, "台積電")
+        self.assertIn("集保大户持股分布", zh_prompt)
+        self.assertIn("85.05%", zh_prompt)
+        self.assertIn("借券卖出余额", zh_prompt)
+        self.assertIn("前一交易日 T-1", zh_prompt)
+        self.assertIn("移动停利参考价", zh_prompt)
+        self.assertIn("1040.00", zh_prompt)
+
+        en_ctx = {**ctx, "stock_name": "TSMC", "report_language": "en"}
+        en_ctx["trend_analysis"] = {
+            **ctx["trend_analysis"],
+            "trend_status": "Bullish",
+            "volume_status": "Normal",
+            "volume_trend": "Steady",
+        }
+        en_prompt = analyzer._format_prompt(en_ctx, "TSMC", report_language="en")
+        self.assertIn("TDCC Big-Holder Distribution", en_prompt)
+        self.assertIn("Institutional SBL Short-Sale Balance", en_prompt)
+        self.assertIn("prior trading day T-1", en_prompt)
+        self.assertIn("Trailing Profit Stop Ref", en_prompt)
+        self.assertIn("1040.00", en_prompt)
+        cjk_in_en = re.findall(r"[\u4e00-\u9fff]", en_prompt)
+        self.assertEqual(cjk_in_en, [], f"Unexpected CJK in EN prompt: {cjk_in_en[:10]}")
+
+    def test_chandelier_trailing_stop_math_and_report_rendering(self) -> None:
+        import pandas as pd
+        from src.analyzer import AnalysisResult
+        from src.notification import NotificationService
+        from src.stock_analyzer import StockTrendAnalyzer
+
+        dates = pd.date_range("2026-10-01", periods=30, freq="B")
+        closes = [100.0 + i * 1.0 for i in range(30)]
+        df = pd.DataFrame({
+            "date": dates,
+            "open": [c - 0.5 for c in closes],
+            "high": [c + 2.0 for c in closes],
+            "low": [c - 2.0 for c in closes],
+            "close": closes,
+            "volume": [1_000_000] * 30,
+        })
+        tr = StockTrendAnalyzer().analyze(df, "NVDA")
+        self.assertGreater(tr.atr_14, 0)
+        self.assertAlmostEqual(tr.high_20d, max(df["high"].tail(20)), places=2)
+        self.assertAlmostEqual(tr.chandelier_stop, round(tr.high_20d - 2.5 * tr.atr_14, 2), places=2)
+
+        # Held & locks-in-profit callout + triggered highlight
+        svc = NotificationService.__new__(NotificationService)
+        svc._config = SimpleNamespace(report_compact_unchanged=False)
+        svc._report_show_llm_model = False
+        svc._report_summary_only = False
+        svc._history_compare_cache = {}
+        svc._get_history_compare_context = lambda _res: {"history_by_code": {}}
+
+        held_profit_lines: list[str] = []
+        svc._append_trailing_stop_callout(
+            held_profit_lines,
+            {
+                "user_holding": {"configured": True, "is_held": True, "avg_cost": 100.0},
+                "trailing_stop": {"stop_price": 120.5, "high_20d": 131.0, "current_price": 129.0, "distance_pct": -6.6, "is_triggered": False},
+            },
+            "zh",
+        )
+        self.assertIn("可锁定浮盈", "\n".join(held_profit_lines))
+
+        # Unheld bearish stock should NOT show trailing profit stop callout
+        unheld_bear_lines: list[str] = []
+        svc._append_trailing_stop_callout(
+            unheld_bear_lines,
+            {
+                "user_holding": {"configured": True, "is_held": False},
+                "data_perspective": {"trend_status": {"is_bullish": False}},
+                "trailing_stop": {"stop_price": 120.5, "high_20d": 131.0, "current_price": 115.0, "distance_pct": 4.8, "is_triggered": True},
+            },
+            "zh",
+        )
+        self.assertEqual(unheld_bear_lines, [])
+
+        # Held stock breaching trailing stop appears in top highlights
+        breached = AnalysisResult(
+            code="AMD", name="AMD", sentiment_score=55, trend_prediction="震荡",
+            operation_advice="持有", decision_type="hold", current_price=118.0, report_language="zh",
+            dashboard={
+                "user_holding": {"configured": True, "is_held": True, "avg_cost": 110.0, "current_price": 118.0, "unrealized_pnl_pct": 7.27},
+                "trailing_stop": {"stop_price": 120.5, "high_20d": 131.0, "current_price": 118.0, "distance_pct": 2.1, "is_triggered": True},
+            },
+        )
+        hl_lines: list[str] = []
+        hl_codes = svc._append_actionable_highlights(hl_lines, [breached], {}, "zh")
+        self.assertIn("AMD", hl_codes)
+        self.assertIn("跌破移动停利参考", "\n".join(hl_lines))
+
+    def test_compact_unchanged_watchlist_collapsing(self) -> None:
+        from src.analyzer import AnalysisResult
+        from src.notification import NotificationService
+
+        svc = NotificationService.__new__(NotificationService)
+        svc._report_show_llm_model = False
+        svc._report_summary_only = False
+        svc._history_compare_cache = {}
+        svc._config = SimpleNamespace(report_compact_unchanged=True)
+
+        quiet_watch = AnalysisResult(
+            code="MU", name="Micron", sentiment_score=56, trend_prediction="震荡",
+            operation_advice="观望", decision_type="hold", current_price=102.5, report_language="zh",
+            dashboard={
+                "user_holding": {"configured": True, "is_held": False},
+                "core_conclusion": {"one_sentence": "区间整理等待方向突破"},
+                "battle_plan": {"sniper_points": {"ideal_buy": "95.00", "stop_loss": "89.00"}},
+            },
+        )
+        held_watch = AnalysisResult(
+            code="GOOG", name="Alphabet", sentiment_score=58, trend_prediction="震荡",
+            operation_advice="持有", decision_type="hold", current_price=182.0, report_language="zh",
+            dashboard={
+                "user_holding": {"configured": True, "is_held": True, "avg_cost": 160.0, "current_price": 182.0, "unrealized_pnl_pct": 13.75},
+                "core_conclusion": {"one_sentence": "趋势稳健继续持有"},
+            },
+        )
+        buy_stock = AnalysisResult(
+            code="NVDA", name="NVIDIA", sentiment_score=80, trend_prediction="看多",
+            operation_advice="买入", decision_type="buy", current_price=145.0, report_language="zh",
+            dashboard={"core_conclusion": {"one_sentence": "放量突破顺势布局"}},
+        )
+        mover_watch = AnalysisResult(
+            code="TSM", name="TSMC ADR", sentiment_score=58, trend_prediction="震荡",
+            operation_advice="观望", decision_type="hold", current_price=205.0, report_language="zh",
+            dashboard={"core_conclusion": {"one_sentence": "评分大幅跳升值得关注"}},
+        )
+        first_run_watch = AnalysisResult(
+            code="SPCX", name="SpaceX ETF", sentiment_score=50, trend_prediction="震荡",
+            operation_advice="观望", decision_type="hold", current_price=22.0, report_language="zh",
+            dashboard={"core_conclusion": {"one_sentence": "次新股持续观察"}},
+        )
+
+        history = {
+            "MU": [{"sentiment_score": 55, "operation_advice": "观望", "action_label": "观望"}],
+            "GOOG": [{"sentiment_score": 58, "operation_advice": "持有", "action_label": "持有"}],
+            "NVDA": [{"sentiment_score": 78, "operation_advice": "买入", "action_label": "买入"}],
+            "TSM": [{"sentiment_score": 44, "operation_advice": "观望", "action_label": "观望"}],  # +14 jump -> highlighted!
+            # SPCX has no prior history -> must stay full
+        }
+        svc._get_history_compare_context = lambda _res: {"history_by_code": history}
+
+        report_compact = svc.generate_dashboard_report(
+            [quiet_watch, held_watch, buy_stock, mover_watch, first_run_watch],
+            report_date="2026-12-02",
+        )
+        self.assertIn("## 📋 无明显异动标的（精简摘要）", report_compact)
+        # MU collapsed -> no full H2 card, appears in compact section with score delta & sniper prices
+        self.assertNotIn("## ⚪ Micron (MU)", report_compact)
+        self.assertIn("**Micron (MU)**", report_compact)
+        self.assertIn("56分，+1", report_compact)
+        self.assertIn("买点 95.00 / 止损 89.00", report_compact)
+        # Held, buy, mover (+14), and first-run stocks all keep full H2 cards
+        self.assertIn("## 🟡 Alphabet (GOOG)", report_compact)
+        self.assertIn("## 🟢 NVIDIA (NVDA)", report_compact)
+        self.assertIn("## ⚪ TSMC ADR (TSM)", report_compact)
+        self.assertIn("## ⚪ SpaceX ETF (SPCX)", report_compact)
+
+        # When disabled (default), MU renders full H2 card and no compact section appears
+        svc._config = SimpleNamespace(report_compact_unchanged=False)
+        report_full = svc.generate_dashboard_report(
+            [quiet_watch, buy_stock],
+            report_date="2026-12-02",
+        )
+        self.assertNotIn("无明显异动标的", report_full)
+        self.assertIn("## ⚪ Micron (MU)", report_full)
+
+
 if __name__ == "__main__":
     unittest.main()
+
 
 
 

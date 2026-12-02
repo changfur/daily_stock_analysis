@@ -459,6 +459,7 @@ jobs:
           REPORT_LANGUAGE: ${{ vars.REPORT_LANGUAGE || secrets.REPORT_LANGUAGE || '' }}
           REPORT_SHOW_LLM_MODEL: ${{ vars.REPORT_SHOW_LLM_MODEL || secrets.REPORT_SHOW_LLM_MODEL || 'true' }}
           REPORT_HISTORY_COMPARE_N: ${{ vars.REPORT_HISTORY_COMPARE_N || secrets.REPORT_HISTORY_COMPARE_N || '3' }}
+          REPORT_COMPACT_UNCHANGED: ${{ vars.REPORT_COMPACT_UNCHANGED || secrets.REPORT_COMPACT_UNCHANGED || 'true' }}
           ANALYSIS_STRATEGIES: ${{ vars.ANALYSIS_STRATEGIES || secrets.ANALYSIS_STRATEGIES || 'growth_quality,expectation_repricing,bull_trend' }}
           MY_HOLDINGS: ${{ vars.MY_HOLDINGS || secrets.MY_HOLDINGS || '' }}
           CROSS_ASSET_CONTEXT_ENABLED: ${{ vars.CROSS_ASSET_CONTEXT_ENABLED || secrets.CROSS_ASSET_CONTEXT_ENABLED || 'true' }}
@@ -645,6 +646,7 @@ jobs:
               cutoff_90 = (datetime.now() - timedelta(days=90)).strftime("%Y-%m-%d %H:%M:%S")
               cutoff_120 = (datetime.now() - timedelta(days=120)).strftime("%Y-%m-%d %H:%M:%S")
               cutoff_180_date = (datetime.now() - timedelta(days=180)).strftime("%Y-%m-%d")
+              cutoff_365_date = (datetime.now() - timedelta(days=365)).strftime("%Y-%m-%d")
               rules = [
                   ("analysis_history", "created_at", cutoff_120),
                   ("news_intel", "fetched_at", cutoff_90),
@@ -652,6 +654,7 @@ jobs:
                   ("llm_usage", "called_at", cutoff_90),
                   ("market_sentiment_snapshots", "created_at", cutoff_90),
                   ("stock_daily", "date", cutoff_180_date),
+                  ("tw_tdcc_weekly", "data_date", cutoff_365_date),
               ]
               total_deleted = 0
               for table, col, cutoff in rules:

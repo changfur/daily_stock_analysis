@@ -128,9 +128,11 @@ class TrendAnalysisResult:
     rsi_status: RSIStatus = RSIStatus.NEUTRAL
     rsi_signal: str = ""              # RSI 信号描述
 
-    # ATR 波动率指标（14日平均真实波幅）
+    # ATR 波动率指标（14日平均真实波幅）与吊灯移动停利参考（20日高点 - 2.5×ATR14）
     atr_14: float = 0.0             # ATR(14) 绝对波幅
     atr_pct: float = 0.0            # ATR(14) / current_price * 100 (%)
+    high_20d: float = 0.0           # 近 20 日最高价
+    chandelier_stop: float = 0.0    # 20日最高价 - 2.5 × ATR(14) 移动停利参考价
 
     # 实际参与分析的历史日线根数（用于识别刚上市次新股）
     history_bars_count: int = 0
@@ -176,6 +178,8 @@ class TrendAnalysisResult:
             'rsi_signal': self.rsi_signal,
             'atr_14': self.atr_14,
             'atr_pct': self.atr_pct,
+            'high_20d': self.high_20d,
+            'chandelier_stop': self.chandelier_stop,
             'history_bars_count': self.history_bars_count,
         }
 
@@ -338,6 +342,14 @@ class StockTrendAnalyzer:
             result.atr_14 = round(latest_atr, 4)
             if result.current_price > 0:
                 result.atr_pct = round(latest_atr / result.current_price * 100.0, 2)
+            recent_highs = high.tail(20).dropna()
+            if not recent_highs.empty:
+                h20 = float(recent_highs.max())
+                if h20 == h20 and h20 > 0:
+                    result.high_20d = round(h20, 4)
+                    c_stop = h20 - 2.5 * latest_atr
+                    if c_stop > 0:
+                        result.chandelier_stop = round(c_stop, 2)
         except Exception:
             return
     

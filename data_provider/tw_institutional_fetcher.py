@@ -25,7 +25,9 @@ Units are **shares (股)**, not lots (張). Buy/sell-net signs are preserved
 
 from __future__ import annotations
 
+import csv
 from datetime import datetime, timedelta
+import io
 import logging
 import re
 import threading
@@ -46,6 +48,9 @@ _MI_MARGN_URL = "https://www.twse.com.tw/rwd/zh/marginTrading/MI_MARGN"
 _TPEX_MARGIN_URL = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_margin_balance"
 _TWSE_MONTHLY_REV_URL = "https://openapi.twse.com.tw/v1/opendata/t187ap05_L"
 _TPEX_MONTHLY_REV_URL = "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap05_O"
+_TDCC_URL = "https://smart.tdcc.com.tw/opendata/getOD.ashx?id=1-5"
+_TWT93U_URL = "https://www.twse.com.tw/rwd/zh/marginTrading/TWT93U"
+_TWT93U_LEGACY_URL = "https://www.twse.com.tw/exchangeReport/TWT93U"
 _COUNT_WITH_LIMIT_RE = re.compile(r"^\s*([\d,]+)\s*(?:\(\s*([\d,]+)\s*\))?\s*$")
 _UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -1206,6 +1211,336 @@ class TwInstitutionalFetcher:
                     self._cache[key] = table_out
                     self._cache_at[key] = time.time()
             return table_out
+
+    def _get_text(self, url: str, params: Optional[dict] = None) -> str:
+        self._throttle()
+        resp = requests.get(
+            url,
+            params=params,
+            headers={"User-Agent": _UA, "Accept": "text/csv,text/plain,*/*"},
+            timeout=max(self._timeout, 25),
+        )
+        resp.raise_for_status()
+        resp.encoding = resp.encoding or "utf-8"
+        return resp.text
+
+    # ---------------------------------------- TDCC weekly big-holder distribution (集保大戶)
+    def get_tdcc_distribution(self, stock_code: str) -> Optional[dict]:
+        """Return latest weekly TDCC 400+/1000+ lot big-holder ratio for ``.TW`` / ``.TWO``.
+
+        Source (keyless Taiwan Depository & Clearing Corp open-data CSV, whole-market cached):
+          - ``https://smart.tdcc.com.tw/opendata/getOD.ashx?id=1-5``
+
+        The feed only carries the latest published week; week-over-week deltas are computed
+        by persisting weekly snapshots in SQLite (``DatabaseManager.upsert_and_get_tdcc_wow``).
+        Strictly fail-open: any network/parse error returns ``None``.
+        """
+        market = self._market_of(stock_code)
+        if market is None:
+            return None
+        base = self._base_code(stock_code)
+        try:
+            table = self._whole_market_tdcc()
+        except Exception as exc:  # noqa: BLE001 - fail-open
+            logger.info("[tw-tdcc] fetch failed code=%s: %s", stock_code, exc)
+            return None
+        if not table:
+            return None
+        rec = table.get(base)
+        return dict(rec) if isinstance(rec, dict) else None
+
+    def _whole_market_tdcc(self) -> Dict[str, dict]:
+        key = ("tw_tdcc", None)
+        cached = self._read_cache(key)
+        if cached is not None:
+            return cached
+        breaker_key = "tw_tdcc"
+        with self._key_lock(key):
+            cached = self._read_cache(key)
+            if cached is not None:
+                return cached
+            if not self._breaker.is_available(breaker_key):
+                logger.info("[tw-tdcc] circuit OPEN -> skip fetch, fail-open")
+                return {}
+            try:
+                raw_csv = self._get_text(_TDCC_URL)
+            except Exception as exc:
+                self._breaker.record_failure(breaker_key, str(exc))
+                raise
+            self._breaker.record_success(breaker_key)
+            table_out = self._parse_tdcc_csv(raw_csv)
+            if table_out:
+                with self._lock:
+                    self._cache[key] = table_out
+                    self._cache_at[key] = time.time()
+            return table_out
+
+    @classmethod
+    def _parse_tdcc_csv(cls, raw_csv: str) -> Dict[str, dict]:
+        """Parse TDCC weekly open-data CSV into per-stock 400+/1000+ lot aggregates."""
+        if not raw_csv or not isinstance(raw_csv, str):
+            return {}
+        cleaned = raw_csv.lstrip("\ufeff").strip()
+        if not cleaned:
+            return {}
+        reader = csv.DictReader(io.StringIO(cleaned))
+        fieldnames = [str(f or "").strip() for f in (reader.fieldnames or [])]
+        if not fieldnames:
+            return {}
+
+        def _find_col(substr: str) -> Optional[str]:
+            for raw_name in reader.fieldnames or []:
+                if substr in str(raw_name or "").strip():
+                    return raw_name
+            return None
+
+        date_col = _find_col("資料日期")
+        code_col = _find_col("證券代號")
+        level_col = _find_col("持股分級")
+        holders_col = _find_col("人數")
+        pct_col = _find_col("集保庫存數比例")
+        if not all((date_col, code_col, level_col, pct_col)):
+            logger.info("[tw-tdcc] CSV header missing/renamed -> fail-open")
+            return {}
+
+        agg: Dict[str, Dict[str, Any]] = {}
+        for row in reader:
+            if not isinstance(row, dict):
+                continue
+            code = str(row.get(code_col) or "").strip().upper()
+            if not code:
+                continue
+            ad_date = cls._norm_ad_date(row.get(date_col))
+            if not ad_date:
+                continue
+            level = _to_int(row.get(level_col))
+            if level is None:
+                continue
+            pct = cls._to_float(row.get(pct_col))
+            holders = _to_int(row.get(holders_col)) if holders_col else None
+
+            bucket = agg.get(code)
+            if bucket is None:
+                bucket = {
+                    "stock_code": code,
+                    "date": ad_date,
+                    "pct_400_plus": 0.0,
+                    "pct_1000_plus": 0.0,
+                    "holders_400_plus": 0,
+                    "holders_1000_plus": 0,
+                    "total_holders_level17": None,
+                    "total_holders_sum": 0,
+                    "seen_std_level": False,
+                }
+                agg[code] = bucket
+            if 1 <= level <= 15:
+                bucket["seen_std_level"] = True
+                if holders is not None and holders >= 0:
+                    bucket["total_holders_sum"] += holders
+                if level >= 12:
+                    if pct is not None:
+                        bucket["pct_400_plus"] += pct
+                    if holders is not None and holders >= 0:
+                        bucket["holders_400_plus"] += holders
+                if level == 15:
+                    if pct is not None:
+                        bucket["pct_1000_plus"] += pct
+                    if holders is not None and holders >= 0:
+                        bucket["holders_1000_plus"] += holders
+            elif level == 17 and holders is not None and holders >= 0:
+                bucket["total_holders_level17"] = holders
+
+        out: Dict[str, dict] = {}
+        for code, b in agg.items():
+            if not b["seen_std_level"]:
+                continue
+            total_holders = (
+                b["total_holders_level17"]
+                if b["total_holders_level17"] is not None
+                else (b["total_holders_sum"] if b["total_holders_sum"] > 0 else None)
+            )
+            out[code] = {
+                "stock_code": code,
+                "date": b["date"],
+                "date_iso": _format_ad_date_iso(b["date"]),
+                "source": "TDCC-OpenData",
+                "pct_400_plus": round(float(b["pct_400_plus"]), 2),
+                "pct_1000_plus": round(float(b["pct_1000_plus"]), 2),
+                "holders_400_plus": int(b["holders_400_plus"]),
+                "holders_1000_plus": int(b["holders_1000_plus"]),
+                "total_holders": int(total_holders) if total_holders is not None else None,
+            }
+        return out
+
+    # ---------------------------------------- TWSE TWT93U SBL short-sale balance (借券賣出餘額)
+    def get_sbl_short_balance(
+        self, stock_code: str, date: Optional[str] = None
+    ) -> Optional[dict]:
+        """Return TWSE ``TWT93U`` SBL short-sale balance (already sold, not merely borrowed).
+
+        TWSE listed (``.TW``) only; TPEx (``.TWO``) and non-TW tickers return ``None``.
+        Note: TWSE publishes ``TWT93U`` around 22:30 Taipei time, so afternoon runs receive
+        the latest published session (T-1) with explicit ``date_iso`` attribution.
+        Strictly fail-open.
+        """
+        if self._market_of(stock_code) != "twse":
+            return None
+        base = self._base_code(stock_code)
+        try:
+            table = self._whole_market_twse_sbl(date)
+        except Exception as exc:  # noqa: BLE001 - fail-open
+            logger.info("[tw-sbl] fetch failed code=%s: %s", stock_code, exc)
+            return None
+        if not table:
+            return None
+        rec = table.get(base)
+        return dict(rec) if isinstance(rec, dict) else None
+
+    def _whole_market_twse_sbl(self, date: Optional[str]) -> Dict[str, dict]:
+        ad_date = self._norm_ad_date(date)
+        key = ("twse_sbl", ad_date)
+        cached = self._read_cache(key)
+        if cached is not None:
+            return cached
+        breaker_key = "twse_sbl"
+        with self._key_lock(key):
+            cached = self._read_cache(key)
+            if cached is not None:
+                return cached
+            if not self._breaker.is_available(breaker_key):
+                logger.info("[tw-sbl] circuit OPEN -> skip fetch, fail-open")
+                return {}
+            try:
+                table = self._fetch_twse_sbl(ad_date)
+            except Exception as exc:
+                self._breaker.record_failure(breaker_key, str(exc))
+                raise
+            self._breaker.record_success(breaker_key)
+            if table:
+                with self._lock:
+                    self._cache[key] = table
+                    self._cache_at[key] = time.time()
+            return table
+
+    def _fetch_twse_sbl(self, ad_date: Optional[str]) -> Dict[str, dict]:
+        params: Dict[str, str] = {"response": "json"}
+        if ad_date:
+            params["date"] = ad_date
+        for url in (_TWT93U_URL, _TWT93U_LEGACY_URL):
+            try:
+                payload = self._get_json(url, params)
+            except Exception:
+                if url == _TWT93U_LEGACY_URL:
+                    raise
+                continue
+            parsed = self._parse_twse_sbl_payload(payload, ad_date)
+            if parsed:
+                return parsed
+        return {}
+
+    @classmethod
+    def _parse_twse_sbl_payload(
+        cls, payload: Any, requested_ad_date: Optional[str]
+    ) -> Dict[str, dict]:
+        if not isinstance(payload, dict) or payload.get("stat") != "OK":
+            return {}
+        payload_date = cls._norm_ad_date(payload.get("date"))
+        if requested_ad_date and payload_date and payload_date != requested_ad_date:
+            logger.info(
+                "[tw-sbl] TWSE TWT93U requested date %s != served %s -> fail-open",
+                requested_ad_date,
+                payload_date,
+            )
+            return {}
+        resolved_date = payload_date or requested_ad_date
+        if not resolved_date:
+            return {}
+
+        candidate_tables: List[Dict[str, Any]] = []
+        if isinstance(payload.get("fields"), list) and isinstance(payload.get("data"), list):
+            candidate_tables.append({"fields": payload["fields"], "data": payload["data"]})
+        if isinstance(payload.get("tables"), list):
+            for t in payload["tables"]:
+                if isinstance(t, dict) and isinstance(t.get("fields"), list) and isinstance(t.get("data"), list):
+                    candidate_tables.append(t)
+
+        target_fields: Optional[List[str]] = None
+        target_rows: Optional[List[Any]] = None
+        for tbl in candidate_tables:
+            fields = [str(f or "").strip() for f in tbl["fields"]]
+            if (
+                any(k in fields for k in ("代號", "股票代號", "證券代號"))
+                and "當日賣出" in fields
+                and "當日還券" in fields
+                and "當日餘額" in fields
+            ):
+                target_fields = fields
+                target_rows = tbl["data"]
+                break
+
+        if not target_fields or not target_rows:
+            logger.info("[tw-sbl] TWSE TWT93U table/header missing or renamed -> fail-open")
+            return {}
+
+        code_idx = next(
+            target_fields.index(k) for k in ("代號", "股票代號", "證券代號") if k in target_fields
+        )
+        sell_idx = target_fields.index("當日賣出")
+        return_idx = target_fields.index("當日還券")
+        curr_idx = target_fields.index("當日餘額")
+        prev_candidates = [i for i, f in enumerate(target_fields) if f == "前日餘額" and i < sell_idx]
+        if not prev_candidates:
+            logger.info("[tw-sbl] TWSE TWT93U SBL prev-balance column missing -> fail-open")
+            return {}
+        # TWT93U lists 融券 前日餘額 first and 借券賣出 前日餘額 second (right before 當日賣出).
+        prev_idx = prev_candidates[-1]
+        limit_idx = next(
+            (i for i, f in enumerate(target_fields) if f in ("次一營業日可限額", "次一營業日可借券賣出限額")),
+            None,
+        )
+        req_max = max(code_idx, prev_idx, sell_idx, return_idx, curr_idx)
+
+        table_out: Dict[str, dict] = {}
+        for row in target_rows:
+            if not isinstance(row, (list, tuple)) or req_max >= len(row):
+                continue
+            code = str(row[code_idx] or "").strip().upper()
+            if not code or code in ("合計", "總計"):
+                continue
+            prev_sh = _to_int(row[prev_idx])
+            sell_sh = _to_int(row[sell_idx])
+            ret_sh = _to_int(row[return_idx])
+            curr_sh = _to_int(row[curr_idx])
+            if prev_sh is None or sell_sh is None or ret_sh is None or curr_sh is None:
+                continue
+            limit_sh = (
+                _to_int(row[limit_idx])
+                if limit_idx is not None and limit_idx < len(row)
+                else None
+            )
+            net_chg_sh = curr_sh - prev_sh
+            rec: Dict[str, Any] = {
+                "stock_code": code,
+                "date": resolved_date,
+                "date_iso": _format_ad_date_iso(resolved_date),
+                "market": "上市",
+                "source": "TWSE-TWT93U",
+                "unit": "shares",
+                "sbl_prev_shares": prev_sh,
+                "sbl_sell_shares": sell_sh,
+                "sbl_return_shares": ret_sh,
+                "sbl_balance_shares": curr_sh,
+                "sbl_net_change_shares": net_chg_sh,
+                "sbl_balance_lots": int(round(curr_sh / 1000.0)),
+                "sbl_sell_lots": int(round(sell_sh / 1000.0)),
+                "sbl_return_lots": int(round(ret_sh / 1000.0)),
+                "sbl_net_change_lots": int(round(net_chg_sh / 1000.0)),
+            }
+            if limit_sh is not None:
+                rec["sbl_next_day_limit_shares"] = limit_sh
+                rec["sbl_next_day_limit_lots"] = int(round(limit_sh / 1000.0))
+            table_out[code] = rec
+        return table_out
 
 
 
