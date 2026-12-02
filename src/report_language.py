@@ -246,6 +246,12 @@ _STRATEGY_SKILL_CANONICAL_MAP = {
     "wave theory": "wave_theory",
     "wave_theory": "wave_theory",
     "波浪理论": "wave_theory",
+    "foreign_investors": "foreign_investors",
+    "foreign investors": "foreign_investors",
+    "investment_trust": "investment_trust",
+    "investment trust": "investment_trust",
+    "dealers": "dealers",
+    "proprietary_dealers": "dealers",
 }
 
 _STRATEGY_SKILL_TRANSLATIONS = {
@@ -264,6 +270,9 @@ _STRATEGY_SKILL_TRANSLATIONS = {
     "one_yang_three_yin": {"zh": "一阳三阴", "en": "One Yang Three Yin", "ko": "일양삼음"},
     "shrink_pullback": {"zh": "缩量回踩", "en": "Shrink Pullback", "ko": "거래량 축소 눌림"},
     "wave_theory": {"zh": "波浪理论", "en": "Wave Theory", "ko": "파동 이론"},
+    "foreign_investors": {"zh": "外资", "en": "Foreign Investors", "ko": "외국인"},
+    "investment_trust": {"zh": "投信", "en": "Investment Trust", "ko": "투신"},
+    "dealers": {"zh": "自营商", "en": "Dealers", "ko": "딜러"},
 }
 
 _CHIP_HEALTH_CANONICAL_MAP = {
@@ -1110,8 +1119,28 @@ def localize_strategy_conflict_description(conflict_type: Any, language: Optiona
             "en": "Strategy score adjustments contradict each other, showing large disagreement in marginal scoring.",
             "ko": "전략별 점수 조정 방향이 서로 충돌해 동일 종목의 한계 평가 차이가 큽니다.",
         },
+        "institutional_divergence": {
+            "zh": "机构筹码动向分歧",
+            "en": "Institutional flow divergence",
+            "ko": "기관 수급 엇갈림",
+        },
+        "fundamental_vs_technical": {
+            "zh": "基本面与技术面信号分歧",
+            "en": "Fundamental vs. technical divergence",
+            "ko": "펀더멘털과 기술적 신호 괴리",
+        },
+        "short_vs_long_term": {
+            "zh": "短线节奏与中长线趋势分歧",
+            "en": "Short-term vs. long-term trend divergence",
+            "ko": "단기 흐름과 중장기 추세 괴리",
+        },
+        "technical_vs_sentiment": {
+            "zh": "技术面与市场情绪分歧",
+            "en": "Technical vs. sentiment divergence",
+            "ko": "기술적 지표와 시장 심리 괴리",
+        },
     }
-    localized = translations.get(key, {})
+    localized = translations.get(key.lower(), {}) or translations.get(key, {})
     return localized.get(lang) or localized.get("zh") or key
 
 

@@ -1188,6 +1188,22 @@ class NotificationService(
         return name.replace('*', r'\*') if name else name
 
     @staticmethod
+    def _strip_redundant_prefix(value: Any, prefixes: Tuple[str, ...]) -> str:
+        """Remove a duplicated leading label prefix (e.g. '空仓者建议：') when already rendered by the field label."""
+        if value is None:
+            return 'N/A'
+        text = str(value).strip()
+        if not text or text == 'N/A':
+            return text
+        lowered = text.lower()
+        for prefix in prefixes:
+            if lowered.startswith(prefix.lower()):
+                stripped = text[len(prefix):].lstrip(" ：:").strip()
+                if stripped:
+                    return stripped
+        return text
+
+    @staticmethod
     def _clean_sniper_value(value: Any) -> str:
         """Normalize sniper point values and remove redundant label prefixes."""
         if value is None:
@@ -1196,15 +1212,29 @@ class NotificationService(
             return str(value)
         if not isinstance(value, str):
             return str(value)
-        if not value or value == 'N/A':
-            return value
-        prefixes = ['理想买入点：', '次优买入点：', '止损位：', '目标位：',
-                     '理想买入点:', '次优买入点:', '止损位:', '目标位:',
-                     'Ideal Entry:', 'Secondary Entry:', 'Stop Loss:', 'Target:']
+        text = value.strip()
+        if not text or text == 'N/A':
+            return text
+        prefixes = (
+            '理想买入点：', '理想买入点:', '理想買入點：', '理想買入點:',
+            '理想入场位：', '理想入场位:', '理想入場位：', '理想入場位:',
+            '第一买入点：', '第一买入点:', '第一買入點：', '第一買入點:',
+            '次优买入点：', '次优买入点:', '次優買入點：', '次優買入點:',
+            '次优入场位：', '次优入场位:', '次優入場位：', '次優入場位:',
+            '第二买入点：', '第二买入点:', '第二買入點：', '第二買入點:',
+            '止损位：', '止损位:', '止損位：', '止損位:',
+            '止损价：', '止损价:', '止損價：', '止損價:',
+            '目标位：', '目标位:', '目標位：', '目標位:',
+            '目标价：', '目标价:', '目標價：', '目標價:',
+            '止盈位：', '止盈位:', '止盈价：', '止盈價：',
+            'Ideal Entry:', 'Secondary Entry:', 'Stop Loss:', 'Take Profit:', 'Target:',
+        )
+        lowered = text.lower()
         for prefix in prefixes:
-            if value.startswith(prefix):
-                return value[len(prefix):]
-        return value
+            if lowered.startswith(prefix.lower()):
+                stripped = text[len(prefix):].strip()
+                return stripped or text
+        return text
 
     @staticmethod
     def _phase_decision_list(value: Any) -> List[str]:
@@ -1492,12 +1522,20 @@ class NotificationService(
                     uh_is_held = bool(uh.get('is_held')) if uh_configured else False
                     advice_rows: List[str] = []
                     if not uh_configured or not uh_is_held:
+                        no_pos_txt = self._strip_redundant_prefix(
+                            pos_advice.get('no_position', self._get_display_operation_advice(result, report_language)),
+                            ('空仓者建议', '空倉者建議', '空仓建议', '空倉建議', 'No Position', 'Advice for those without a position'),
+                        )
                         advice_rows.append(
-                            f"| 🆕 **{labels['no_position_label']}** | {pos_advice.get('no_position', self._get_display_operation_advice(result, report_language))} |"
+                            f"| 🆕 **{labels['no_position_label']}** | {no_pos_txt} |"
                         )
                     if not uh_configured or uh_is_held:
+                        has_pos_txt = self._strip_redundant_prefix(
+                            pos_advice.get('has_position', labels['continue_holding']),
+                            ('持仓者建议', '持倉者建議', '持仓建议', '持倉建議', 'Holding', 'Advice for holders'),
+                        )
                         advice_rows.append(
-                            f"| 💼 **{labels['has_position_label']}** | {pos_advice.get('has_position', labels['continue_holding'])} |"
+                            f"| 💼 **{labels['has_position_label']}** | {has_pos_txt} |"
                         )
                     if advice_rows:
                         report_lines.extend([
@@ -1646,10 +1684,22 @@ class NotificationService(
                     # 仓位策略
                     position = battle.get('position_strategy', {})
                     if position:
+                        sugg_pos = self._strip_redundant_prefix(
+                            position.get('suggested_position', 'N/A'),
+                            ('建议仓位', '建議倉位', '仓位建议', '倉位建議', 'Suggested Position'),
+                        )
+                        entry_plan = self._strip_redundant_prefix(
+                            position.get('entry_plan', 'N/A'),
+                            ('分批建仓策略', '分批建倉策略', '建仓策略', '建倉策略', 'Entry Plan'),
+                        )
+                        risk_ctrl = self._strip_redundant_prefix(
+                            position.get('risk_control', 'N/A'),
+                            ('风控策略', '風控策略', '风控建议', '風控建議', 'Risk Control'),
+                        )
                         report_lines.extend([
-                            f"**💰 {labels['suggested_position_label']}**: {position.get('suggested_position', 'N/A')}",
-                            f"- {labels['entry_plan_label']}: {position.get('entry_plan', 'N/A')}",
-                            f"- {labels['risk_control_label']}: {position.get('risk_control', 'N/A')}",
+                            f"**💰 {labels['suggested_position_label']}**: {sugg_pos}",
+                            f"- {labels['entry_plan_label']}: {entry_plan}",
+                            f"- {labels['risk_control_label']}: {risk_ctrl}",
                             "",
                         ])
                     # 检查清单
@@ -2822,9 +2872,10 @@ class NotificationService(
         # Saturday-morning Taipei run covers Friday's US market close: also emit the weekly scorecard
         # when report_date falls on Saturday and the batch includes US equities.
         if not is_friday and parsed_report_date is not None and parsed_report_date.weekday() == 5 and results:
+            from src.core.trading_calendar import get_market_for_stock
+
             has_us_equity = any(
-                "." not in str(getattr(r, "code", "") or "").strip()
-                and not str(getattr(r, "code", "") or "").strip().isdigit()
+                get_market_for_stock(str(getattr(r, "code", "") or "").strip()) == "us"
                 for r in results
             )
             if has_us_equity:

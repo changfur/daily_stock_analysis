@@ -543,16 +543,43 @@ class TelegramSender:
                 out.append("• " + "｜".join(buf))
             return out
 
-        # Multi-row multi-column tables (e.g. 歷史訊號對比)
+        # 3-column summary tables (e.g. 集中市場指標（TWSE）/ 三大法人（TWSE）):
+        # render column-0 header once as a sub-heading instead of repeating it on every bullet row.
+        if col_count == 3:
+            if headers[0]:
+                out.append(f"📌 **{headers[0]}**")
+            for row in rows:
+                c0 = row[0] if len(row) > 0 else ""
+                c1 = row[1] if len(row) > 1 else ""
+                c2 = row[2] if len(row) > 2 else ""
+                if c0 and c1:
+                    note = f"（{c2}）" if c2 and c2 not in ("-", "—", "N/A") else ""
+                    out.append(f"• {c0}：{c1}{note}")
+                else:
+                    parts = [v for v in (c0, c1, c2) if v and v not in ("-", "—", "N/A")]
+                    if parts:
+                        out.append("• " + "｜".join(parts))
+            return out
+
+        # Multi-row 4+ column tables (e.g. 歷史訊號對比 / 主要指數 / 策略勝率追蹤):
+        # lead with row[0] directly (self-identifying) and skip N/A trailing cells.
         for row in rows:
+            lead = row[0] if len(row) > 0 else ""
             parts: list[str] = []
-            for idx, header in enumerate(headers):
+            for idx in range(1, col_count):
+                header = headers[idx]
                 val = row[idx] if idx < len(row) else ""
-                if header and val:
-                    parts.append(f"{header}：{val}")
-                elif val:
+                if not val or val == "N/A":
+                    continue
+                if header:
+                    parts.append(f"{header} {val}")
+                else:
                     parts.append(val)
-            if parts:
+            if lead and parts:
+                out.append(f"• {lead}：" + "｜".join(parts))
+            elif lead:
+                out.append(f"• {lead}")
+            elif parts:
                 out.append("• " + "｜".join(parts))
         return out
 

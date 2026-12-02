@@ -4616,12 +4616,13 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             )
 
         try:
-            raw_text = self.generate_text(repair_prompt, max_tokens=768, temperature=0.3)
+            raw_text = self.generate_text(repair_prompt, max_tokens=2048, temperature=0.3)
         except Exception as exc:
             logger.info("[price_sanity] %s(%s) auto-repair LLM call failed (fail-open): %s", name, code, exc)
             return False
 
         if not isinstance(raw_text, str) or not raw_text.strip():
+            logger.info("[price_sanity] %s(%s) auto-repair returned empty response (fail-open)", name, code)
             return False
 
         cleaned = raw_text.strip()
@@ -4631,6 +4632,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         start_idx = cleaned.find("{")
         end_idx = cleaned.rfind("}")
         if start_idx == -1 or end_idx <= start_idx:
+            logger.info("[price_sanity] %s(%s) auto-repair returned non-JSON text (len=%d, fail-open)", name, code, len(cleaned))
             return False
         json_snippet = cleaned[start_idx:end_idx + 1]
 
@@ -4641,7 +4643,8 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             try:
                 import json_repair
                 parsed = json_repair.loads(json_snippet)
-            except Exception:
+            except Exception as parse_exc:
+                logger.info("[price_sanity] %s(%s) auto-repair JSON parse failed (%s, fail-open)", name, code, type(parse_exc).__name__)
                 return False
         if not isinstance(parsed, dict):
             return False
@@ -4655,6 +4658,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 candidate_points[key] = val.strip()
 
         if "stop_loss" not in candidate_points:
+            logger.info("[price_sanity] %s(%s) auto-repair response missing stop_loss (fail-open)", name, code)
             return False
 
         # Verify on a deep copy first so a bad repair never corrupts the original result.

@@ -881,8 +881,12 @@ def escape_telegram_non_link_markdown_chars(content: str) -> str:
     literal backslashes in Telegram clients (e.g. 'Apple Inc.\\(AAPL\\)').
     """
     return re.sub(
-        r'(?P<link>\[[^\]]+\]\(https?://[^)]+\))|\[',
-        lambda match: match.group("link") or "\\" + match.group(),
+        r'(?P<link>\[[^\]]+\]\(https?://[^)]+\))|(?P<bracket>\[)|(?P<under>(?<=[A-Za-z0-9])_(?=[A-Za-z0-9]))',
+        lambda match: (
+            match.group("link")
+            if match.group("link") is not None
+            else "\\" + match.group()
+        ),
         content,
     )
 

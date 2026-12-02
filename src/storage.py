@@ -1433,6 +1433,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 db_url = config.get_db_url()
 
             self._db_url = db_url
+            self._drift_pruned_codes: set[str] = set()
             self._sqlite_wal_enabled = config.sqlite_wal_enabled
             self._sqlite_busy_timeout_ms = config.sqlite_busy_timeout_ms
             self._sqlite_write_retry_max = config.sqlite_write_retry_max

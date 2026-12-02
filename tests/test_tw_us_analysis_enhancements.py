@@ -2491,6 +2491,98 @@ class TestAuditFixesRegression(unittest.TestCase):
             out_df = pipeline._augment_historical_with_realtime(hist_df, dateless_quote, "AMD")
         self.assertEqual(len(out_df), 1)
 
+    def test_telegram_table_declutter_prefix_strip_underscore_escape_and_p3_polish(self):
+        import tempfile
+        from src.analyzer import AnalysisResult
+        from src.formatters import escape_telegram_non_link_markdown_chars
+        from src.notification import NotificationService
+        from src.notification_sender.telegram_sender import TelegramSender
+        from src.report_language import localize_strategy_conflict_description, localize_strategy_skill
+        from src.storage import DatabaseManager
+
+        # 1. 3-column summary table renders 1 heading + concise rows without repeating header on every row
+        sender = TelegramSender.__new__(TelegramSender)
+        tw_table_md = "\n".join([
+            "| 三大法人（TWSE） | 买卖超（亿新台币） | 备注 |",
+            "|------|------|------|",
+            "| 外资及陆资 | -2.67 亿 | 净卖超 |",
+            "| 投信 | +49.01 亿 | 净买超 |",
+            "",
+            "| 指数 | 最新 | 涨跌幅 | 成交额(十亿新台币) |",
+            "|------|------|--------|-----------|",
+            "| 台湾加权指数 | 41252.01 | 🔴 -0.69% | N/A |",
+            "| 台湾柜买指数 | 310.92 | 🔴 -2.06% | N/A |",
+        ])
+        tg_out = sender._convert_to_telegram_markdown(tw_table_md)
+        self.assertEqual(tg_out.count("三大法人（TWSE）"), 1)
+        self.assertIn("• 外资及陆资：-2.67 亿（净卖超）", tg_out)
+        self.assertIn("• 投信：+49.01 亿（净买超）", tg_out)
+        self.assertNotIn("买卖超（亿新台币）：", tg_out)
+        self.assertNotIn("备注：", tg_out)
+        self.assertIn("• 台湾加权指数：最新 41252.01｜涨跌幅 🔴 -0.69%", tg_out)
+        self.assertNotIn("N/A", tg_out)
+
+        # 2. Snake_case underscores escaped outside links while preserving links and intentional italics
+        md_u = "Low: institutional_divergence (_note_) [link](https://example.com/a_b_c)"
+        esc_u = escape_telegram_non_link_markdown_chars(md_u)
+        self.assertIn("institutional\\_divergence", esc_u)
+        self.assertIn("(_note_)", esc_u)
+        self.assertIn("[link](https://example.com/a_b_c)", esc_u)
+
+        # 3. Conflict description and institutional participant localization
+        self.assertEqual(localize_strategy_conflict_description("institutional_divergence", "zh"), "机构筹码动向分歧")
+        self.assertEqual(localize_strategy_skill("foreign_investors", "zh"), "外资")
+        self.assertEqual(localize_strategy_skill("investment_trust", "zh"), "投信")
+
+        # 4. Redundant prefix stripping for sniper points, position advice, and battle plan strategy
+        svc = NotificationService.__new__(NotificationService)
+        svc._config = SimpleNamespace(report_show_llm_model=False, report_history_compare_n=0)
+        svc._report_show_llm_model = False
+        svc._report_summary_only = False
+        self.assertEqual(svc._clean_sniper_value("理想入场位：335.32元（回踩MA20）"), "335.32元（回踩MA20）")
+        self.assertEqual(svc._clean_sniper_value("次优入场位：310.55元"), "310.55元")
+        res = AnalysisResult(
+            code="2618.TW", name="長榮航", sentiment_score=76, trend_prediction="看多",
+            operation_advice="买入", decision_type="buy", report_language="zh",
+            dashboard={
+                "core_conclusion": {
+                    "one_sentence": "分批低吸",
+                    "position_advice": {"no_position": "空仓者建议：不追高，等待回踩"},
+                },
+                "battle_plan": {
+                    "sniper_points": {"ideal_buy": "理想入场位：46.50元", "secondary_buy": "次优入场位：45.80元", "stop_loss": "止损位：44.80元", "take_profit": "目标位：51.50元"},
+                    "position_strategy": {
+                        "suggested_position": "建议仓位：2-3成",
+                        "entry_plan": "分批建仓策略：回踩分两批建仓",
+                        "risk_control": "风控策略：跌破44.80止损",
+                    },
+                },
+            },
+        )
+        dash_md = svc.generate_dashboard_report([res], report_date="2026-12-02")
+        self.assertNotIn("空仓者建议：", dash_md)
+        self.assertNotIn("理想入场位：", dash_md)
+        self.assertNotIn("建议仓位：建议仓位", dash_md)
+        self.assertNotIn("分批建仓策略：", dash_md)
+        self.assertNotIn("风控策略: 风控策略：", dash_md)
+        self.assertIn("不追高，等待回踩", dash_md)
+        self.assertIn("46.50元", dash_md)
+
+        # 5. P3 polish: DatabaseManager pre-initializes _drift_pruned_codes & Saturday scorecard detects BRK.B
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = DatabaseManager(db_url=f"sqlite:///{tmpdir}/p3_init.db")
+            self.assertIsInstance(db._drift_pruned_codes, set)
+            self.assertFalse(db.consume_price_drift_flag("2330.TW"))
+
+        sat_lines = []
+        brk_batch = [AnalysisResult(code="BRK.B", name="Berkshire", sentiment_score=70, trend_prediction="看多", operation_advice="持有")]
+        fake_stats = {"buckets": [{"skill_id": "growth_quality", "horizon": "5d", "evaluated": 5, "hit": 4, "miss": 1, "raw_avg_directional_return_pct": 1.85, "sample_sufficient": False}]}
+        with patch("src.services.skill_opinion_performance_service.SkillOpinionPerformanceService.get_stats", return_value=fake_stats), patch.object(
+            NotificationService, "_compute_long_horizon_skill_buckets", return_value=[]
+        ):
+            svc._append_weekly_strategy_scorecard(sat_lines, "2026-12-05", "zh", results=brk_batch)
+        self.assertIn("策略胜率追踪", "\n".join(sat_lines))
+
 
 if __name__ == "__main__":
     unittest.main()
