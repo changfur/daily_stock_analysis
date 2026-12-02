@@ -42,6 +42,8 @@ def _to_yf_symbol(code: str, market: str) -> str:
         return f"{c}.T"
     if market == "kr" and not c.endswith((".KS", ".KQ")):
         return f"{c}.KS"
+    if market == "us" and "." in c:
+        return c.replace(".", "-")
     return c
 
 
@@ -246,7 +248,7 @@ class WeeklyTrendFetcher:
             try:
                 import yfinance as yf
 
-                hist = yf.Ticker(symbol).history(period="1y", interval="1wk", auto_adjust=False)
+                hist = yf.Ticker(symbol).history(period="1y", interval="1wk", auto_adjust=True)
                 if hist is None or hist.empty:
                     return None
                 df = hist.copy()

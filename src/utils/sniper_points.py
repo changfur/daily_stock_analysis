@@ -30,6 +30,17 @@ def parse_sniper_value(value: Any) -> Optional[float]:
     except ValueError:
         pass
 
+    def _is_non_price_number(source_text: str, start_idx: int, end_idx: int) -> bool:
+        prefix = source_text[max(0, start_idx - 4):start_idx].upper()
+        if prefix.endswith(("MA", "EMA", "SMA", "BOLL", "RSI", "ATR")):
+            return True
+        suffix = source_text[end_idx:end_idx + 2]
+        if suffix and suffix[0] in ("日", "天", "周", "週", "月", "年", "%", "％", "倍"):
+            return True
+        if suffix[:1].lower() in ("d", "w") and (len(suffix) == 1 or not suffix[1].isalpha()):
+            return True
+        return False
+
     colon_pos = max(text.rfind("："), text.rfind(":"))
     yuan_pos = text.find("元", colon_pos + 1 if colon_pos != -1 else 0)
     if yuan_pos != -1:
@@ -37,8 +48,7 @@ def parse_sniper_value(value: Any) -> Optional[float]:
         segment = text[segment_start:yuan_pos]
         valid_numbers = []
         for match in re.finditer(r"-?\d+(?:\.\d+)?", segment):
-            start_idx = match.start()
-            if start_idx >= 2 and segment[start_idx - 2:start_idx].upper() == "MA":
+            if _is_non_price_number(segment, match.start(), match.end()):
                 continue
             valid_numbers.append(match.group())
         if valid_numbers:
@@ -57,8 +67,7 @@ def parse_sniper_value(value: Any) -> Optional[float]:
 
     valid_numbers = []
     for match in re.finditer(r"\d+(?:\.\d+)?", search_text):
-        start_idx = match.start()
-        if start_idx >= 2 and search_text[start_idx - 2:start_idx].upper() == "MA":
+        if _is_non_price_number(search_text, match.start(), match.end()):
             continue
         valid_numbers.append(match.group())
     if valid_numbers:

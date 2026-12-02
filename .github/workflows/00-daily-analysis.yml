@@ -471,6 +471,10 @@ jobs:
           # 系统配置
           # ==========================================
           LOG_LEVEL: INFO
+          LOG_DEBUG_FILE_ENABLED: ${{ github.event.inputs.debug == 'true' && 'true' || 'false' }}
+          STOCK_INDEX_REMOTE_UPDATE_ENABLED: "false"
+          LITELLM_LOCAL_MODEL_COST_MAP: "True"
+          ANSPIRE_LLM_ENABLED: "false"
           MAX_WORKERS: ${{ vars.MAX_WORKERS || secrets.MAX_WORKERS || '1' }}
           PER_STOCK_TIMEOUT_SECONDS: ${{ vars.PER_STOCK_TIMEOUT_SECONDS || secrets.PER_STOCK_TIMEOUT_SECONDS }}
           # 筹码分布：默认 false（云端接口不稳定）；需启用时在 Settings → Variables 添加 ENABLE_CHIP_DISTRIBUTION=true
@@ -663,9 +667,11 @@ jobs:
               conn.commit()
               if total_deleted > 0:
                   cur.execute("VACUUM")
+              # Flush WAL frames into the main .db file so actions/cache captures every committed row
+              cur.execute("PRAGMA wal_checkpoint(TRUNCATE)")
               conn.close()
               size_mb = os.path.getsize(db_path) / (1024 * 1024)
-              print(f"🧹 SQLite retention prune complete: deleted={total_deleted} rows, db_size={size_mb:.2f} MB")
+              print(f"🧹 SQLite retention prune & WAL checkpoint complete: deleted={total_deleted} rows, db_size={size_mb:.2f} MB")
           except Exception as exc:
               print(f"⚠️ SQLite retention prune skipped (fail-open): {exc}")
           PY

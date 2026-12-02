@@ -122,12 +122,20 @@ def _yoy_from_row(row: Optional[pd.Series]) -> Optional[float]:
     return round((latest - prev_year) / abs(prev_year) * 100.0, 4)
 
 
-def _epoch_to_date(value: Any) -> Optional[str]:
+def _epoch_to_date(value: Any, tz_name: Optional[str] = None) -> Optional[str]:
     raw = _safe_float(value)
     if raw is None:
         return None
+    tz: Any = timezone.utc
+    if tz_name:
+        try:
+            from zoneinfo import ZoneInfo
+
+            tz = ZoneInfo(tz_name)
+        except Exception:
+            tz = timezone.utc
     try:
-        return datetime.fromtimestamp(raw, tz=timezone.utc).date().isoformat()
+        return datetime.fromtimestamp(raw, tz=tz).date().isoformat()
     except (OverflowError, OSError, ValueError):
         return None
 
@@ -349,7 +357,8 @@ class YfinanceFundamentalAdapter:
                     "currency": financial_currency,
                     "quarters": quarters_list,
                 }
-                # Revenue trajectory (prefer YoY if >=5 quarters in rev_map, else QoQ sequence across recent 4Q)
+                # Revenue trajectory: prefer YoY growth to avoid false "contracting" flags on
+                # seasonal businesses (e.g. AMZN Q4 holiday peak -> Q1).
                 rev_vals = [q["revenue"] for q in quarters_list if q.get("revenue") is not None]
                 if len(rev_vals) >= 3:
                     qoq_changes = [
@@ -359,15 +368,29 @@ class YfinanceFundamentalAdapter:
                     ]
                     if qoq_changes:
                         q_trend["revenue_qoq_pct_series"] = qoq_changes
-                    if rev_vals[-1] > rev_vals[0]:
+                    ref_yoy = growth_payload.get("revenue_yoy")
+                    if ref_yoy is not None:
+                        if ref_yoy < 0:
+                            q_trend["revenue_momentum"] = "contracting"
+                        elif len(qoq_changes) >= 2 and qoq_changes[-1] > qoq_changes[-2] + 1.5 and qoq_changes[-1] > 0:
+                            q_trend["revenue_momentum"] = "accelerating"
+                        elif ref_yoy >= 10.0:
+                            q_trend["revenue_momentum"] = "steady_growth"
+                        elif len(qoq_changes) >= 2 and qoq_changes[-1] < qoq_changes[-2] - 2.0 and qoq_changes[-1] < 0:
+                            q_trend["revenue_momentum"] = "decelerating"
+                        else:
+                            q_trend["revenue_momentum"] = "steady_growth"
+                    elif rev_vals[-1] > rev_vals[0]:
                         if len(qoq_changes) >= 2 and qoq_changes[-1] > qoq_changes[-2] + 1.5 and qoq_changes[-1] > 0:
                             q_trend["revenue_momentum"] = "accelerating"
                         elif len(qoq_changes) >= 2 and qoq_changes[-1] < qoq_changes[-2] - 2.0:
                             q_trend["revenue_momentum"] = "decelerating"
                         else:
                             q_trend["revenue_momentum"] = "steady_growth"
-                    else:
+                    elif qoq_changes and qoq_changes[-1] < 0:
                         q_trend["revenue_momentum"] = "contracting"
+                    else:
+                        q_trend["revenue_momentum"] = "decelerating"
 
                 gm_vals = [q["gross_margin_pct"] for q in quarters_list if q.get("gross_margin_pct") is not None]
                 if len(gm_vals) >= 2:
@@ -403,12 +426,15 @@ class YfinanceFundamentalAdapter:
                     for idx, row_s in eh_sorted.iterrows():
                         eps_est = _safe_float(row_s.get("epsEstimate"))
                         eps_act = _safe_float(row_s.get("epsActual"))
-                        surp_pct = _safe_float(row_s.get("surprisePercent"))
-                        if surp_pct is not None and abs(surp_pct) <= 5.0:
-                            # yfinance typically returns surprisePercent as ratio (e.g. 0.085 = +8.5%)
-                            surp_pct = round(surp_pct * 100.0, 2)
-                        elif surp_pct is not None:
-                            surp_pct = round(surp_pct, 2)
+                        raw_surp = _safe_float(row_s.get("surprisePercent"))
+                        # Compute surprise percentage directly from actual vs estimate whenever possible
+                        # to avoid ratio-vs-percent ambiguity on large surprises (>500%).
+                        if eps_act is not None and eps_est is not None and abs(eps_est) > 1e-9:
+                            surp_pct: Optional[float] = round((eps_act - eps_est) / abs(eps_est) * 100.0, 2)
+                        elif raw_surp is not None:
+                            surp_pct = round(raw_surp * 100.0, 2) if abs(raw_surp) <= 5.0 else round(raw_surp, 2)
+                        else:
+                            surp_pct = None
                         if eps_est is None and eps_act is None and surp_pct is None:
                             continue
                         ts_val = pd.to_datetime(idx, errors="coerce")
@@ -624,6 +650,19 @@ class YfinanceFundamentalAdapter:
         except Exception:
             cal = None
 
+        exchange_tz = str(info.get("exchangeTimezoneName") or "").strip() or None
+        if not exchange_tz:
+            if symbol.endswith((".TW", ".TWO")):
+                exchange_tz = "Asia/Taipei"
+            elif symbol.endswith(".HK"):
+                exchange_tz = "Asia/Hong_Kong"
+            elif symbol.endswith(".T"):
+                exchange_tz = "Asia/Tokyo"
+            elif symbol.endswith((".KS", ".KQ")):
+                exchange_tz = "Asia/Seoul"
+            elif "." not in symbol:
+                exchange_tz = "America/New_York"
+
         def _parse_cal_date(raw_val: Any) -> Optional[Any]:
             if raw_val is None or isinstance(raw_val, bool):
                 return None
@@ -635,7 +674,7 @@ class YfinanceFundamentalAdapter:
                 except Exception:
                     return None
             if isinstance(raw_val, (int, float)):
-                iso = _epoch_to_date(raw_val)
+                iso = _epoch_to_date(raw_val, tz_name=exchange_tz)
                 return datetime.strptime(iso, "%Y-%m-%d").date() if iso else None
             if isinstance(raw_val, str):
                 text = raw_val.strip()[:10]

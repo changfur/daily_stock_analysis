@@ -278,13 +278,13 @@ def test_screening_us_symbol_can_be_promoted_removed_and_analyzed(
         {"Open": [480.0], "High": [482.0], "Low": [477.0], "Close": [481.0], "Volume": [1200]},
         index=pd.DatetimeIndex(["2026-05-26"], name="Date"),
     )
-    download_data = raw.copy()
-    download_data.columns = pd.MultiIndex.from_product([raw.columns, [yahoo_symbol]])
-    with patch("yfinance.download", return_value=download_data) as download:
+    hist_ticker = MagicMock()
+    hist_ticker.history.return_value = raw
+    with patch("yfinance.Ticker", return_value=hist_ticker) as get_hist_ticker:
         data, source = DataFetcherManager(fetchers=[YfinanceFetcher()]).get_daily_data(
             task.stock_code, start_date="2026-05-25", end_date="2026-05-27",
         )
-    assert download.call_args.kwargs["tickers"] == yahoo_symbol
+    get_hist_ticker.assert_called_once_with(yahoo_symbol)
     assert source == "YfinanceFetcher"
     assert data["close"].tolist() == [481.0]
 

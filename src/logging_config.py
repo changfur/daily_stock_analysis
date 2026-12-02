@@ -147,15 +147,19 @@ def setup_logging(
     root_logger.addHandler(file_handler)
 
     # Handler 3: 调试日志文件（DEBUG 级别，包含所有详细信息）
-    debug_handler = RotatingFileHandler(
-        debug_log_file,
-        maxBytes=50 * 1024 * 1024,  # 50MB
-        backupCount=3,
-        encoding='utf-8'
-    )
-    debug_handler.setLevel(logging.DEBUG)
-    debug_handler.setFormatter(rel_formatter)
-    root_logger.addHandler(debug_handler)
+    # 支持通过 LOG_DEBUG_FILE_ENABLED=false 在非 --debug CI 环境中关闭全量 Prompt 除错日志
+    debug_file_env = os.getenv("LOG_DEBUG_FILE_ENABLED", "true").strip().lower()
+    enable_debug_file = debug or debug_file_env not in ("0", "false", "no", "off")
+    if enable_debug_file:
+        debug_handler = RotatingFileHandler(
+            debug_log_file,
+            maxBytes=50 * 1024 * 1024,  # 50MB
+            backupCount=3,
+            encoding='utf-8'
+        )
+        debug_handler.setLevel(logging.DEBUG)
+        debug_handler.setFormatter(rel_formatter)
+        root_logger.addHandler(debug_handler)
 
     # 降低第三方库的日志级别
     quiet_loggers = DEFAULT_QUIET_LOGGERS.copy()

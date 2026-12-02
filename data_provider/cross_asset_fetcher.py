@@ -28,7 +28,7 @@ from __future__ import annotations
 import logging
 import math
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any, Dict, Optional, Tuple
 
 from src.schemas.cross_asset_context import CROSS_ASSET_GROUPS, CrossAssetItem
@@ -63,7 +63,11 @@ _YF_INDEX_SYMBOLS: Dict[str, Dict[str, Tuple[str, str]]] = {
     },
     "jp": {"N225": ("^N225", "日经225")},
     "kr": {"KS11": ("^KS11", "KOSPI")},
-    "tw": {"TWII": ("^TWII", "台湾加权指数")},
+    "tw": {
+        "TWII": ("^TWII", "台湾加权指数"),
+        "SOX": ("^SOX", "费城半导体指数"),
+        "SPX": ("^GSPC", "标普500"),
+    },
 }
 
 # A-share indices need the akshare CN batch (deferred to a later PR); phase 1
@@ -396,12 +400,19 @@ class CrossAssetFetcher:
     def _is_stale(self, as_of: Optional[date], trade_date: date, threshold_days: int) -> bool:
         if as_of is None:
             return True
-        age_days = (trade_date - as_of).days
-        if age_days < 0:
+        if trade_date < as_of:
             # OR-COR-d20b0d9f: a bar dated AFTER the target can never be
             # "fresh" — the former negative-diff check read it as fresh.
             return True
-        return age_days > max(0, int(threshold_days))
+        # Count Mon-Fri business days elapsed between as_of and trade_date so
+        # Friday closes are not falsely marked stale on Monday mornings.
+        business_days = 0
+        cursor = as_of + timedelta(days=1)
+        while cursor <= trade_date:
+            if cursor.weekday() < 5:
+                business_days += 1
+            cursor += timedelta(days=1)
+        return business_days > max(0, int(threshold_days))
 
     def _timeout_item(self, *, name: str, trade_date: date) -> CrossAssetItem:
         return CrossAssetItem(

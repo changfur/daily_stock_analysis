@@ -3642,6 +3642,42 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                             )
                         ).scalars().all()
                     )
+
+                # Detect split/ex-dividend retro-adjustment drift (e.g. yfinance auto_adjust=True)
+                # on the earliest overlapping bar; if prior history is on an older unadjusted scale,
+                # prune rows earlier than this batch so downstream MAs / 20d/60d outcomes see no cliff.
+                if existing_dates:
+                    earliest_batch_date = min(batch_dates)
+                    anchor_date = min(existing_dates)
+                    incoming_close = records_by_date[anchor_date].get('close')
+                    if incoming_close is not None and float(incoming_close) > 0:
+                        stored_close = session.execute(
+                            select(StockDaily.close).where(
+                                and_(
+                                    StockDaily.code == code,
+                                    StockDaily.date == anchor_date,
+                                )
+                            )
+                        ).scalar_one_or_none()
+                        if stored_close is not None and float(stored_close) > 0:
+                            drift_ratio = abs(float(incoming_close) - float(stored_close)) / float(stored_close)
+                            if drift_ratio > 0.015:
+                                deleted_stale = session.query(StockDaily).filter(
+                                    and_(
+                                        StockDaily.code == code,
+                                        StockDaily.date < earliest_batch_date,
+                                    )
+                                ).delete(synchronize_session=False)
+                                if deleted_stale:
+                                    logger.info(
+                                        "Detected adjusted-price drift (%.2f%%) for %s at %s; pruned %d older unadjusted rows before %s",
+                                        drift_ratio * 100.0,
+                                        code,
+                                        anchor_date,
+                                        deleted_stale,
+                                        earliest_batch_date,
+                                    )
+
                 new_records = [
                     record for record in records if record['date'] not in existing_dates
                 ]

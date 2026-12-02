@@ -30,6 +30,12 @@ _OPENCC_INIT_ATTEMPTED = False
 _TELEGRAM_URL_RE = re.compile(
     r"(\[[^\]]+\]\()([^)]+)(\))|(https?://[^\s)\]>]+)"
 )
+_TELEGRAM_BOT_TOKEN_RE = re.compile(r"bot[^/\s\"']+")
+
+
+def _redact_telegram_token(text: Any) -> str:
+    """Mask Telegram Bot API token segments (bot<token>) before writing to logs."""
+    return _TELEGRAM_BOT_TOKEN_RE.sub("bot***", str(text))
 
 
 def _get_s2twp_converter() -> Optional[Any]:
@@ -40,33 +46,35 @@ def _get_s2twp_converter() -> Optional[Any]:
     with _OPENCC_LOCK:
         if _OPENCC_INIT_ATTEMPTED:
             return _OPENCC_CONVERTER
-        _OPENCC_INIT_ATTEMPTED = True
         try:
-            from opencc import OpenCC
-        except ImportError as exc:
-            logger.warning("OpenCC not installed; skipping Taiwan Traditional Chinese conversion: %s", exc)
-            return None
-
-        converter = None
-        last_exc: Optional[Exception] = None
-        for config_name in ("s2twp", "s2twp.json"):
             try:
-                candidate = OpenCC(config_name)
-                # Eagerly warm up internal dictionaries inside the lock so concurrent convert() calls stay read-only.
-                candidate.convert("")
-                converter = candidate
-                break
-            except Exception as exc:  # noqa: BLE001 - fail-open to avoid blocking notifications
-                last_exc = exc
-        if converter is None:
-            logger.warning(
-                "Failed to initialize OpenCC s2twp converter; sending original Telegram content: %s",
-                last_exc,
-            )
-            return None
+                from opencc import OpenCC
+            except ImportError as exc:
+                logger.warning("OpenCC not installed; skipping Taiwan Traditional Chinese conversion: %s", exc)
+                return None
 
-        _OPENCC_CONVERTER = converter
-        return _OPENCC_CONVERTER
+            converter = None
+            last_exc: Optional[Exception] = None
+            for config_name in ("s2twp", "s2twp.json"):
+                try:
+                    candidate = OpenCC(config_name)
+                    # Eagerly warm up internal dictionaries inside the lock so concurrent convert() calls stay read-only.
+                    candidate.convert("")
+                    converter = candidate
+                    break
+                except Exception as exc:  # noqa: BLE001 - fail-open to avoid blocking notifications
+                    last_exc = exc
+            if converter is None:
+                logger.warning(
+                    "Failed to initialize OpenCC s2twp converter; sending original Telegram content: %s",
+                    last_exc,
+                )
+                return None
+
+            _OPENCC_CONVERTER = converter
+            return _OPENCC_CONVERTER
+        finally:
+            _OPENCC_INIT_ATTEMPTED = True
 
 
 class TelegramSender:
@@ -175,13 +183,15 @@ class TelegramSender:
             telegram_content = self._convert_to_telegram_markdown(converted_content)
 
             if utf16_len(telegram_content) <= max_length:
-                # 单条消息发送
+                # 单条消息发送（复用已转换的 telegram_content，避免重复转义）
                 return self._send_telegram_message(
                     api_url,
                     chat_id,
-                    converted_content,
+                    telegram_content,
                     message_thread_id,
                     timeout_seconds=timeout_seconds,
+                    markdown_converted=True,
+                    plain_fallback_text=converted_content,
                 )
             else:
                 # 按 Markdown 转义后的最终 payload 分段，避免转义字符使请求超限
@@ -195,9 +205,9 @@ class TelegramSender:
                 )
 
         except Exception as e:
-            logger.error(f"Failed to send Telegram message: {e}")
+            logger.error("Failed to send Telegram message: %s", _redact_telegram_token(e))
             import traceback
-            logger.debug(traceback.format_exc())
+            logger.debug("%s", _redact_telegram_token(traceback.format_exc()))
             return False
 
     def _send_telegram_message(
@@ -209,10 +219,12 @@ class TelegramSender:
         *,
         timeout_seconds: Optional[float] = None,
         markdown_converted: bool = False,
+        plain_fallback_text: Optional[str] = None,
     ) -> bool:
         """Send a single Telegram message with exponential backoff retry (Fixes #287)"""
         # Convert Markdown to Telegram-compatible format
         telegram_text = text if markdown_converted else self._convert_to_telegram_markdown(text)
+        fallback_text = plain_fallback_text if plain_fallback_text is not None else text
 
         payload = {
             "chat_id": chat_id,
@@ -229,14 +241,24 @@ class TelegramSender:
             try:
                 response = requests.post(api_url, json=payload, timeout=timeout_seconds or 10)
             except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
+                safe_err = _redact_telegram_token(e)
                 if attempt < max_retries:
                     delay = 2 ** attempt  # 2s, 4s
-                    logger.warning(f"Telegram request failed (attempt {attempt}/{max_retries}): {e}, "
-                                   f"retrying in {delay}s...")
+                    logger.warning(
+                        "Telegram request failed (attempt %d/%d): %s, retrying in %ds...",
+                        attempt,
+                        max_retries,
+                        safe_err,
+                        delay,
+                    )
                     time.sleep(delay)
                     continue
                 else:
-                    logger.error(f"Telegram request failed after {max_retries} attempts: {e}")
+                    logger.error(
+                        "Telegram request failed after %d attempts: %s",
+                        max_retries,
+                        safe_err,
+                    )
                     return False
 
             if response.status_code == 200:
@@ -250,7 +272,7 @@ class TelegramSender:
 
                     # If Markdown parsing failed, fall back to plain text
                     if self._should_fallback_to_plain_text(error_desc=error_desc):
-                        if self._send_plain_text_fallback(api_url, payload, text, timeout_seconds=timeout_seconds):
+                        if self._send_plain_text_fallback(api_url, payload, fallback_text, timeout_seconds=timeout_seconds):
                             return True
 
                     return False
@@ -272,7 +294,7 @@ class TelegramSender:
                     time.sleep(delay)
                     continue
                 if self._should_fallback_to_plain_text(response_text=response.text):
-                    if self._send_plain_text_fallback(api_url, payload, text, timeout_seconds=timeout_seconds):
+                    if self._send_plain_text_fallback(api_url, payload, fallback_text, timeout_seconds=timeout_seconds):
                         return True
                 logger.error(f"Telegram request failed: HTTP {response.status_code}")
                 logger.error(f"Response body: {response.text}")
@@ -328,7 +350,7 @@ class TelegramSender:
         try:
             response = requests.post(api_url, json=plain_payload, timeout=timeout_seconds or 10)
         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
-            logger.error(f"Telegram plain-text fallback failed: {e}")
+            logger.error("Telegram plain-text fallback failed: %s", _redact_telegram_token(e))
             return False
 
         if response.status_code == 200:
@@ -460,7 +482,7 @@ class TelegramSender:
             logger.error("Telegram image send failed: %s", response.text[:200])
             return False
         except Exception as e:
-            logger.error("Telegram image send exception: %s", e)
+            logger.error("Telegram image send exception: %s", _redact_telegram_token(e))
             return False
 
     @staticmethod

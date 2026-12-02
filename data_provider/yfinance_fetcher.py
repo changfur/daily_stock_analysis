@@ -302,27 +302,25 @@ class YfinanceFetcher(BaseFetcher):
             except ValueError:
                 yf_end_date = end_date
 
-        logger.debug(f"Calling yfinance.download({yf_code}, {start_date}, {yf_end_date})")
+        logger.debug(f"Calling yfinance.Ticker({yf_code}).history({start_date}, {yf_end_date})")
 
         try:
-            # 使用 yfinance 下载数据
-            df = yf.download(
-                tickers=yf_code,
+            # 使用线程安全的 Ticker.history 替代全局共享状态的 yf.download
+            ticker = yf.Ticker(yf_code)
+            df = ticker.history(
                 start=start_date,
                 end=yf_end_date,
-                progress=False,  # 禁止进度条
                 auto_adjust=True,  # 自动调整价格（复权）
-                multi_level_index=True
             )
 
-            # 筛选出 yf_code 的列, 避免多只股票数据混淆
+            # 兼容 MultiIndex 列名（若上游或测试返回 MultiIndex）
             if isinstance(df.columns, pd.MultiIndex) and len(df.columns) > 1:
                 ticker_level = df.columns.get_level_values(1)
                 mask = ticker_level == yf_code
                 if mask.any():
                     df = df.loc[:, mask].copy()
 
-            if df.empty:
+            if df is None or df.empty:
                 raise DataFetchError(f"Yahoo Finance 未查询到 {stock_code} 的数据")
 
             return df
@@ -381,6 +379,10 @@ class YfinanceFetcher(BaseFetcher):
                     if parsed_dates.notna().any():
                         df = df.rename(columns={index_col: 'date'})
                         df['date'] = parsed_dates
+
+        # Strip exchange tzinfo while preserving the local exchange calendar date
+        if 'date' in df.columns and getattr(df['date'].dt, 'tz', None) is not None:
+            df['date'] = df['date'].dt.tz_localize(None)
 
         # 计算涨跌幅（因为 yfinance 不直接提供）
         if 'close' in df.columns:

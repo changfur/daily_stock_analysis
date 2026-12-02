@@ -813,8 +813,12 @@ class StockAnalysisPipeline:
                             self.fetcher_manager._tw_adr_fetcher = adr_fetcher
                         local_price = getattr(realtime_quote, "price", None) if realtime_quote else None
                         local_date = None
-                        if realtime_quote and getattr(realtime_quote, "quote_time", None):
-                            local_date = str(realtime_quote.quote_time)[:10]
+                        if realtime_quote:
+                            for _dt_attr in ("quote_date", "provider_timestamp", "quote_time"):
+                                _raw_dt = getattr(realtime_quote, _dt_attr, None)
+                                if _raw_dt:
+                                    local_date = str(_raw_dt)[:10]
+                                    break
                         adr_premium = adr_fetcher.get_adr_premium(
                             code,
                             local_price=local_price,
@@ -1269,7 +1273,7 @@ class StockAnalysisPipeline:
             # Step 7.7: price_position fallback
             if result:
                 uh_ctx = enhanced_context.get("user_holding") if isinstance(enhanced_context, dict) else None
-                if isinstance(uh_ctx, dict) and uh_ctx.get("is_held"):
+                if isinstance(uh_ctx, dict) and (uh_ctx.get("configured") or uh_ctx.get("is_held")):
                     if not isinstance(result.dashboard, dict):
                         result.dashboard = {}
                     result.dashboard["user_holding"] = dict(uh_ctx)
@@ -3463,6 +3467,21 @@ class StockAnalysisPipeline:
             last_val.date() if hasattr(last_val, 'date') else
             (last_val if isinstance(last_val, date) else pd.Timestamp(last_val).date())
         )
+        # If realtime quote explicitly carries a quote_date / provider_timestamp that is
+        # older than market_today (e.g. pre-open US run after midnight NY time or stale close),
+        # do not fabricate a duplicate bar for market_today.
+        quote_bar_date: Optional[date] = None
+        for _q_attr in ("quote_date", "provider_timestamp"):
+            _raw_qd = getattr(realtime_quote, _q_attr, None)
+            if _raw_qd:
+                try:
+                    quote_bar_date = date.fromisoformat(str(_raw_qd).strip()[:10])
+                    break
+                except ValueError:
+                    pass
+        if quote_bar_date is not None and quote_bar_date <= last_date and last_date < market_today:
+            return df
+
         yesterday_close = float(df.iloc[-1]['close']) if len(df) > 0 else price
         open_p = getattr(realtime_quote, 'open_price', None) or getattr(
             realtime_quote, 'pre_close', None
@@ -3474,6 +3493,11 @@ class StockAnalysisPipeline:
         pct = getattr(realtime_quote, 'change_pct', None)
 
         if last_date >= market_today:
+            # If the finalized daily bar already has volume and the realtime quote carries
+            # no fresh volume (e.g. post-close fallback quote), keep the finalized OHLCV intact.
+            existing_vol = float(df.iloc[-1]['volume']) if 'volume' in df.columns and pd.notna(df.iloc[-1]['volume']) else 0.0
+            if existing_vol > 0 and vol <= 0:
+                return df
             # 使用实时收盘价更新最后一行；先复制，避免修改调用方传入的 df。
             df = df.copy()
             idx = df.index[-1]

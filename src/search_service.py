@@ -3099,6 +3099,8 @@ class SearchService:
                 code_for_variants = f"HK{base.zfill(5)}"
             elif suffix in {"SH", "SZ", "SS", "BJ"} and base.isdigit() and len(base) == 6:
                 code_for_variants = base
+            elif suffix in {"TW", "TWO"} and re.fullmatch(r"\d{4,6}[A-Z]?", base):
+                code_for_variants = base
             elif suffix == "US" and re.fullmatch(r"[A-Z]{1,5}", base):
                 code_for_variants = base
 

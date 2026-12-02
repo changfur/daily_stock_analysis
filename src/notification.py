@@ -1485,15 +1485,27 @@ class NotificationService(
                     "",
                 ])
                 self._append_user_holding_callout(report_lines, dashboard, report_language)
-                # 持仓分类建议
+                # 持仓分类建议（若已配置 MY_HOLDINGS，仅显示当前持股对应的持仓/空仓建议以减少干扰）
                 if pos_advice:
-                    report_lines.extend([
-                        f"| {labels['position_status_label']} | {labels['action_advice_label']} |",
-                        "|---------|---------|",
-                        f"| 🆕 **{labels['no_position_label']}** | {pos_advice.get('no_position', self._get_display_operation_advice(result, report_language))} |",
-                        f"| 💼 **{labels['has_position_label']}** | {pos_advice.get('has_position', labels['continue_holding'])} |",
-                        "",
-                    ])
+                    uh = dashboard.get('user_holding') if isinstance(dashboard, dict) else None
+                    uh_configured = isinstance(uh, dict) and bool(uh.get('configured'))
+                    uh_is_held = bool(uh.get('is_held')) if uh_configured else False
+                    advice_rows: List[str] = []
+                    if not uh_configured or not uh_is_held:
+                        advice_rows.append(
+                            f"| 🆕 **{labels['no_position_label']}** | {pos_advice.get('no_position', self._get_display_operation_advice(result, report_language))} |"
+                        )
+                    if not uh_configured or uh_is_held:
+                        advice_rows.append(
+                            f"| 💼 **{labels['has_position_label']}** | {pos_advice.get('has_position', labels['continue_holding'])} |"
+                        )
+                    if advice_rows:
+                        report_lines.extend([
+                            f"| {labels['position_status_label']} | {labels['action_advice_label']} |",
+                            "|---------|---------|",
+                            *advice_rows,
+                            "",
+                        ])
 
                 self._append_market_snapshot(report_lines, result)
 
@@ -1887,14 +1899,17 @@ class NotificationService(
                         lines.append(" | ".join(points))
                         lines.append("")
 
-                # 持仓建议
+                # 持仓建议（已配置 MY_HOLDINGS 时仅显示对应状态）
                 pos_advice = core.get('position_advice', {}) if core else {}
                 if pos_advice:
+                    uh = dashboard.get('user_holding') if isinstance(dashboard, dict) else None
+                    uh_configured = isinstance(uh, dict) and bool(uh.get('configured'))
+                    uh_is_held = bool(uh.get('is_held')) if uh_configured else False
                     no_pos = str(pos_advice.get('no_position', ''))
                     has_pos = str(pos_advice.get('has_position', ''))
-                    if no_pos:
+                    if no_pos and (not uh_configured or not uh_is_held):
                         lines.append(f"🆕 {labels['no_position_label']}: {no_pos[:50]}")
-                    if has_pos:
+                    if has_pos and (not uh_configured or uh_is_held):
                         lines.append(f"💼 {labels['has_position_label']}: {has_pos[:50]}")
                     lines.append("")
 
@@ -2227,16 +2242,28 @@ class NotificationService(
                 lines.append(f"**🐻 {labels.get('strongest_bearish_signal_label', '最强看空信号')}**: {bearish}")
             lines.append("")
 
-        # 持仓建议
+        # 持仓建议（已配置 MY_HOLDINGS 时仅显示对应状态）
         pos_advice = core.get('position_advice', {}) if core else {}
         if pos_advice:
-            lines.extend([
-                f"### 💼 {labels['position_advice_heading']}",
-                "",
-                f"- 🆕 **{labels['no_position_label']}**: {pos_advice.get('no_position', self._get_display_operation_advice(result, report_language))}",
-                f"- 💼 **{labels['has_position_label']}**: {pos_advice.get('has_position', labels['continue_holding'])}",
-                "",
-            ])
+            uh = dashboard.get('user_holding') if isinstance(dashboard, dict) else None
+            uh_configured = isinstance(uh, dict) and bool(uh.get('configured'))
+            uh_is_held = bool(uh.get('is_held')) if uh_configured else False
+            single_advice_lines: List[str] = []
+            if not uh_configured or not uh_is_held:
+                single_advice_lines.append(
+                    f"- 🆕 **{labels['no_position_label']}**: {pos_advice.get('no_position', self._get_display_operation_advice(result, report_language))}"
+                )
+            if not uh_configured or uh_is_held:
+                single_advice_lines.append(
+                    f"- 💼 **{labels['has_position_label']}**: {pos_advice.get('has_position', labels['continue_holding'])}"
+                )
+            if single_advice_lines:
+                lines.extend([
+                    f"### 💼 {labels['position_advice_heading']}",
+                    "",
+                    *single_advice_lines,
+                    "",
+                ])
 
         # 财务摘要 / 股东回报 / 关联板块（数据缺失时自动隐藏对应小节）
         self._append_fundamental_blocks(lines, result)
@@ -2485,20 +2512,9 @@ class NotificationService(
 
     @staticmethod
     def _extract_first_price_number(raw: Any) -> Optional[float]:
-        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-            val = float(raw)
-            return val if val > 0 else None
-        if not isinstance(raw, str) or not raw.strip():
-            return None
-        import re
-        match = re.search(r"(\d[\d,]*(?:\.\d+)?)", raw)
-        if not match:
-            return None
-        try:
-            val = float(match.group(1).replace(",", ""))
-            return val if val > 0 else None
-        except ValueError:
-            return None
+        from src.utils.sniper_points import parse_sniper_value
+
+        return parse_sniper_value(raw)
 
     def _append_actionable_highlights(
         self,
@@ -2682,20 +2698,32 @@ class NotificationService(
                 if c_val > 0:
                     bars_by_code[str(code_v)].append((dt_v, c_val))
 
-            agg: Dict[Tuple[str, str], Dict[str, Any]] = {}
+            # Deduplicate same-day reruns per (stock_code, skill_id, sample_date), keeping the latest record
+            deduped_samples: Dict[Tuple[str, str, Any], Any] = {}
             for s in samples:
+                code_s = str(getattr(s, "stock_code", "") or "").strip()
+                skill_id = str(getattr(s, "skill_id", "") or "").strip()
+                ref_dt = getattr(s, "opinion_created_at", None) or getattr(s, "created_at", None)
+                if not code_s or not skill_id or ref_dt is None:
+                    continue
+                sample_date = ref_dt.date() if hasattr(ref_dt, "date") else ref_dt
+                deduped_samples[(code_s, skill_id, sample_date)] = s
+
+            agg: Dict[Tuple[str, str], Dict[str, Any]] = {}
+            for (code_s, skill_id, sample_date), s in deduped_samples.items():
                 sig, invalid, _ = normalize_strategy_signal(getattr(s, "signal", None))
                 if invalid or sig == "hold":
                     continue
                 multiplier = 1.0 if sig in {"buy", "strong_buy"} else -1.0
-                code_s = str(getattr(s, "stock_code", "") or "").strip()
                 bars = bars_by_code.get(code_s)
                 if not bars:
                     continue
-                ref_dt = getattr(s, "opinion_created_at", None) or getattr(s, "created_at", None)
-                if ref_dt is None:
+
+                # Guard against pruned history (>180d retention): if earliest retained bar is >7 calendar days
+                # after sample_date, skip instead of anchoring to an unrelated later bar.
+                earliest_bar_date = bars[0][0]
+                if (earliest_bar_date - sample_date).days > 7:
                     continue
-                sample_date = ref_dt.date() if hasattr(ref_dt, "date") else ref_dt
 
                 # Anchor on latest trading bar <= sample_date (or first bar >= sample_date if recorded on weekend)
                 start_idx: Optional[int] = None
@@ -2710,9 +2738,6 @@ class NotificationService(
                     continue
                 start_close = bars[start_idx][1]
                 forward_bars = bars[start_idx + 1 :]
-                skill_id = str(getattr(s, "skill_id", "") or "").strip()
-                if not skill_id:
-                    continue
 
                 for h_label, h_days in horizons:
                     if len(forward_bars) < h_days:
@@ -2767,7 +2792,12 @@ class NotificationService(
         try:
             is_friday = datetime.strptime(str(report_date)[:10], "%Y-%m-%d").weekday() == 4
         except ValueError:
-            is_friday = False
+            try:
+                from zoneinfo import ZoneInfo
+
+                is_friday = datetime.now(ZoneInfo("Asia/Taipei")).weekday() == 4
+            except Exception:
+                is_friday = False
         if not (force or is_friday):
             return
         try:
@@ -2810,7 +2840,9 @@ class NotificationService(
                 miss = int(b.get("miss") or 0)
                 denom = hit + miss
                 hit_rate = f"{(hit / denom * 100.0):.1f}%" if denom > 0 else "N/A"
-                avg_ret = b.get("avg_return_pct")
+                avg_ret = b.get("avg_directional_return_pct")
+                if avg_ret is None:
+                    avg_ret = b.get("avg_return_pct")
                 avg_ret_txt = f"{float(avg_ret):+.2f}%" if isinstance(avg_ret, (int, float)) else "-"
                 status_tag = (
                     ("Sufficient" if b.get("sample_sufficient") else "Observational")
@@ -2857,7 +2889,16 @@ class NotificationService(
 
         self._append_financial_summary(lines, blocks, labels)
         self._append_shareholder_return(lines, blocks, labels)
-        self._append_institutional_flow(lines, blocks, labels)
+        # Skip duplicate TW institutional shares table when chip_structure already renders the richer lots/trend summary
+        dash = getattr(result, "dashboard", None)
+        chip_struct = (
+            dash.get("data_perspective", {}).get("chip_structure", {})
+            if isinstance(dash, dict) and isinstance(dash.get("data_perspective"), dict)
+            else {}
+        )
+        chip_text = " ".join(str(v) for v in chip_struct.values() if v) if isinstance(chip_struct, dict) else ""
+        if not any(tok in chip_text for tok in ("三大法人", "3-Institutions")):
+            self._append_institutional_flow(lines, blocks, labels)
         self._append_related_boards(lines, blocks, labels)
 
     def _append_financial_summary(

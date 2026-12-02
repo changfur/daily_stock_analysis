@@ -594,7 +594,11 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         Returns:
             MarketOverview: 市场概览数据对象
         """
-        now = get_market_now("tw") if self.region == "tw" else datetime.now()
+        now = (
+            get_market_now(self.region)
+            if self.region in ("tw", "us", "hk", "jp", "kr", "cn")
+            else datetime.now()
+        )
         today = now.strftime('%Y-%m-%d')
         overview = MarketOverview(date=today)
         
@@ -1842,7 +1846,23 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         else:
             data_quality = "partial"
 
-        score = int(round(breadth_score * 0.45 + index_score * 0.35 + limit_score * 0.20))
+        weights = {"breadth": 0.45, "index": 0.35, "limit": 0.20}
+        active_weight = sum(
+            weight for key, weight in weights.items() if dimensions[key]["available"]
+        )
+        if active_weight > 0:
+            score = int(
+                round(
+                    sum(
+                        dimensions[key]["score"] * weight
+                        for key, weight in weights.items()
+                        if dimensions[key]["available"]
+                    )
+                    / active_weight
+                )
+            )
+        else:
+            score = 50
         if self._get_review_language() == "en":
             if score >= 70:
                 label = "risk-on"
