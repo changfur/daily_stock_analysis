@@ -59,15 +59,41 @@ def _negation_hints_for(language: str) -> tuple[str, ...]:
     return _NEGATION_HINTS_ZH
 
 
+_SEVERE_CONSERVATIVE_TAGS = {"high_risk", "market_cooling", "low_position_cap"}
+
+
+def _is_overridden_by_live_risk_on(
+    daily_market_context: Any,
+    cross_asset_context: Any,
+) -> bool:
+    """When live cross-asset context is clearly risk_on, do not let a mild stale
+    'conservative' summary from the prior session crush current buy signals."""
+    if not isinstance(cross_asset_context, Mapping):
+        return False
+    appetite = str(cross_asset_context.get("risk_appetite") or "").strip().lower()
+    if appetite != "risk_on":
+        return False
+    if isinstance(daily_market_context, Mapping):
+        tags = daily_market_context.get("risk_tags")
+        if isinstance(tags, list) and any(str(tag) in _SEVERE_CONSERVATIVE_TAGS for tag in tags):
+            return False
+        if str(daily_market_context.get("position_cap") or "").strip():
+            return False
+    return True
+
+
 def apply_daily_market_context_guardrail(
     result: Any,
     *,
     daily_market_context: Any,
+    cross_asset_context: Any = None,
     report_language: str = "zh",
 ) -> List[str]:
     """Soften aggressive buy advice when daily market context is conservative."""
 
     if result is None or not _is_conservative_context(daily_market_context):
+        return []
+    if _is_overridden_by_live_risk_on(daily_market_context, cross_asset_context):
         return []
 
     language = normalize_report_language(report_language or getattr(result, "report_language", "zh"))
@@ -124,14 +150,50 @@ def _sync_softened_dashboard_fields(
     dashboard["operation_advice"] = softened_advice
     dashboard["decision_type"] = "hold"
 
+    uh = dashboard.get("user_holding")
+    has_personal_holding = isinstance(uh, Mapping) and bool(uh.get("is_held"))
+    caution_prefix = "[Cautious market] " if language == "en" else ("【大盘偏谨慎】" if language == "zh" else "[시장 신중] ")
+
     core = dashboard.get("core_conclusion")
     if isinstance(core, dict):
-        core["one_sentence"] = softened_advice
-        core["position_advice"] = _softened_position_advice(language)
+        if has_personal_holding:
+            orig_one = str(core.get("one_sentence") or "").strip()
+            core["one_sentence"] = (
+                orig_one
+                if orig_one.startswith(caution_prefix)
+                else (f"{caution_prefix}{orig_one}" if orig_one else softened_advice)
+            )
+            pos_adv = core.get("position_advice")
+            softened_pos = _softened_position_advice(language)
+            if isinstance(pos_adv, dict):
+                orig_has = str(pos_adv.get("has_position") or "").strip()
+                pos_adv["no_position"] = softened_pos["no_position"]
+                pos_adv["has_position"] = (
+                    orig_has
+                    if (orig_has and orig_has.startswith(caution_prefix))
+                    else (f"{caution_prefix}{orig_has}" if orig_has else softened_pos["has_position"])
+                )
+            else:
+                core["position_advice"] = softened_pos
+        else:
+            core["one_sentence"] = softened_advice
+            core["position_advice"] = _softened_position_advice(language)
 
     battle_plan = dashboard.get("battle_plan")
     if isinstance(battle_plan, dict):
-        battle_plan["position_strategy"] = _softened_position_strategy(language)
+        if has_personal_holding and isinstance(battle_plan.get("position_strategy"), dict):
+            softened_strat = _softened_position_strategy(language)
+            strat = battle_plan["position_strategy"]
+            orig_rc = str(strat.get("risk_control") or "").strip()
+            strat["suggested_position"] = softened_strat["suggested_position"]
+            strat["entry_plan"] = softened_strat["entry_plan"]
+            strat["risk_control"] = (
+                orig_rc
+                if (orig_rc and orig_rc.startswith(caution_prefix))
+                else (f"{caution_prefix}{orig_rc}" if orig_rc else softened_strat["risk_control"])
+            )
+        else:
+            battle_plan["position_strategy"] = _softened_position_strategy(language)
 
 
 def _softened_position_advice(language: str) -> dict[str, str]:

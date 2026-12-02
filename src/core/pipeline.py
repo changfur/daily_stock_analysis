@@ -1268,6 +1268,11 @@ class StockAnalysisPipeline:
 
             # Step 7.7: price_position fallback
             if result:
+                uh_ctx = enhanced_context.get("user_holding") if isinstance(enhanced_context, dict) else None
+                if isinstance(uh_ctx, dict) and uh_ctx.get("is_held"):
+                    if not isinstance(result.dashboard, dict):
+                        result.dashboard = {}
+                    result.dashboard["user_holding"] = dict(uh_ctx)
                 fill_price_position_if_needed(result, trend_result, realtime_quote)
                 action_source_advice = getattr(result, "operation_advice", None)
                 stabilize_decision_with_structure(result, trend_result, fundamental_context)
@@ -1283,6 +1288,7 @@ class StockAnalysisPipeline:
                 market_context_adjustments = apply_daily_market_context_guardrail(
                     result,
                     daily_market_context=enhanced_context.get("daily_market_context"),
+                    cross_asset_context=enhanced_context.get("cross_asset_context"),
                     report_language=getattr(result, "report_language", None)
                     or getattr(self.config, "report_language", "zh"),
                 )
@@ -1314,11 +1320,6 @@ class StockAnalysisPipeline:
 
             if result:
                 self._append_daily_data_source(result, context, analysis_target)
-                uh_ctx = enhanced_context.get("user_holding") if isinstance(enhanced_context, dict) else None
-                if isinstance(uh_ctx, dict) and uh_ctx.get("is_held"):
-                    if not isinstance(result.dashboard, dict):
-                        result.dashboard = {}
-                    result.dashboard["user_holding"] = dict(uh_ctx)
 
             # Step 8: 保存分析历史记录
             if result and result.success and _is_current_stock_cancelled():
@@ -2285,6 +2286,7 @@ class StockAnalysisPipeline:
                 market_context_adjustments = apply_daily_market_context_guardrail(
                     result,
                     daily_market_context=initial_context.get("daily_market_context"),
+                    cross_asset_context=initial_context.get("cross_asset_context"),
                     report_language=getattr(result, "report_language", None)
                     or getattr(self.config, "report_language", "zh"),
                 )

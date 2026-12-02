@@ -2647,6 +2647,113 @@ class NotificationService(
                 "",
             ])
 
+    @staticmethod
+    def _compute_long_horizon_skill_buckets(
+        db_manager: Any = None,
+        horizons: Tuple[Tuple[str, int], ...] = (("20d", 20), ("60d", 60)),
+    ) -> List[Dict[str, Any]]:
+        """Evaluate 20d (~1M) and 60d (~1Q) directional outcomes directly from local SQLite samples & daily bars."""
+        from collections import defaultdict
+        from src.agent.protocols import normalize_strategy_signal
+        from src.storage import DatabaseManager, SkillOpinionSampleRecord, StockDaily
+
+        db = db_manager or DatabaseManager.get_instance()
+        with db.session_scope() as session:
+            samples = session.query(SkillOpinionSampleRecord).all()
+            if not samples:
+                return []
+            codes = sorted({str(s.stock_code or "").strip() for s in samples if getattr(s, "stock_code", None)})
+            if not codes:
+                return []
+            bar_rows = (
+                session.query(StockDaily.code, StockDaily.date, StockDaily.close)
+                .filter(StockDaily.code.in_(codes))
+                .order_by(StockDaily.code.asc(), StockDaily.date.asc())
+                .all()
+            )
+            bars_by_code: Dict[str, List[Tuple[Any, float]]] = defaultdict(list)
+            for code_v, dt_v, close_v in bar_rows:
+                if dt_v is None or close_v is None:
+                    continue
+                try:
+                    c_val = float(close_v)
+                except (TypeError, ValueError):
+                    continue
+                if c_val > 0:
+                    bars_by_code[str(code_v)].append((dt_v, c_val))
+
+            agg: Dict[Tuple[str, str], Dict[str, Any]] = {}
+            for s in samples:
+                sig, invalid, _ = normalize_strategy_signal(getattr(s, "signal", None))
+                if invalid or sig == "hold":
+                    continue
+                multiplier = 1.0 if sig in {"buy", "strong_buy"} else -1.0
+                code_s = str(getattr(s, "stock_code", "") or "").strip()
+                bars = bars_by_code.get(code_s)
+                if not bars:
+                    continue
+                ref_dt = getattr(s, "opinion_created_at", None) or getattr(s, "created_at", None)
+                if ref_dt is None:
+                    continue
+                sample_date = ref_dt.date() if hasattr(ref_dt, "date") else ref_dt
+
+                # Anchor on latest trading bar <= sample_date (or first bar >= sample_date if recorded on weekend)
+                start_idx: Optional[int] = None
+                for idx, (b_date, _) in enumerate(bars):
+                    if b_date <= sample_date:
+                        start_idx = idx
+                    else:
+                        if start_idx is None:
+                            start_idx = idx
+                        break
+                if start_idx is None:
+                    continue
+                start_close = bars[start_idx][1]
+                forward_bars = bars[start_idx + 1 :]
+                skill_id = str(getattr(s, "skill_id", "") or "").strip()
+                if not skill_id:
+                    continue
+
+                for h_label, h_days in horizons:
+                    if len(forward_bars) < h_days:
+                        continue
+                    end_close = forward_bars[h_days - 1][1]
+                    dir_ret_pct = ((end_close - start_close) / start_close * 100.0) * multiplier
+                    key = (skill_id, h_label)
+                    bucket = agg.setdefault(
+                        key,
+                        {
+                            "skill_id": skill_id,
+                            "horizon": h_label,
+                            "evaluated": 0,
+                            "hit": 0,
+                            "miss": 0,
+                            "sum_ret_pct": 0.0,
+                        },
+                    )
+                    bucket["evaluated"] += 1
+                    bucket["sum_ret_pct"] += dir_ret_pct
+                    if dir_ret_pct > 0.0:
+                        bucket["hit"] += 1
+                    else:
+                        bucket["miss"] += 1
+
+        results_list: List[Dict[str, Any]] = []
+        for b in agg.values():
+            ev = b["evaluated"]
+            results_list.append(
+                {
+                    "skill_id": b["skill_id"],
+                    "horizon": b["horizon"],
+                    "evaluated": ev,
+                    "hit": b["hit"],
+                    "miss": b["miss"],
+                    "avg_return_pct": round(b["sum_ret_pct"] / ev, 2) if ev > 0 else None,
+                    "sample_sufficient": ev >= 30,
+                }
+            )
+        return results_list
+
     def _append_weekly_strategy_scorecard(
         self,
         lines: List[str],
@@ -2654,8 +2761,9 @@ class NotificationService(
         report_language: str,
         *,
         force: bool = False,
+        db_manager: Any = None,
     ) -> None:
-        """Append a compact Friday strategy win-rate scorecard when evaluated outcomes exist."""
+        """Append a compact Friday strategy win-rate scorecard across short (5d/10d) and medium/long (20d/60d) horizons."""
         try:
             is_friday = datetime.strptime(str(report_date)[:10], "%Y-%m-%d").weekday() == 4
         except ValueError:
@@ -2666,15 +2774,35 @@ class NotificationService(
             from src.services.skill_opinion_performance_service import SkillOpinionPerformanceService
             from src.report_language import localize_strategy_skill
 
-            stats = SkillOpinionPerformanceService().get_stats(horizons=("5d", "10d"))
-            buckets = stats.get("buckets") if isinstance(stats, dict) else []
-            evaluated_buckets = [b for b in buckets if isinstance(b, dict) and int(b.get("evaluated") or 0) > 0]
+            short_buckets: List[Dict[str, Any]] = []
+            try:
+                stats = SkillOpinionPerformanceService(db_manager=db_manager).get_stats(horizons=("5d", "10d"))
+                raw_short = stats.get("buckets") if isinstance(stats, dict) else []
+                short_buckets = [b for b in raw_short if isinstance(b, dict) and int(b.get("evaluated") or 0) > 0]
+            except Exception:
+                short_buckets = []
+
+            long_buckets: List[Dict[str, Any]] = []
+            try:
+                long_buckets = self._compute_long_horizon_skill_buckets(db_manager=db_manager)
+            except Exception:
+                long_buckets = []
+
+            evaluated_buckets = short_buckets + long_buckets
             if not evaluated_buckets:
                 return
 
+            horizon_order = {"5d": 0, "10d": 1, "20d": 2, "60d": 3}
+            evaluated_buckets.sort(
+                key=lambda b: (
+                    str(b.get("skill_id") or ""),
+                    horizon_order.get(str(b.get("horizon") or ""), 99),
+                )
+            )
+
             en = report_language == "en"
             rows: List[str] = []
-            for b in evaluated_buckets[:9]:
+            for b in evaluated_buckets[:16]:
                 skill_label = localize_strategy_skill(b.get("skill_id"), report_language)
                 horizon = str(b.get("horizon") or "")
                 ev = int(b.get("evaluated") or 0)
@@ -2682,12 +2810,16 @@ class NotificationService(
                 miss = int(b.get("miss") or 0)
                 denom = hit + miss
                 hit_rate = f"{(hit / denom * 100.0):.1f}%" if denom > 0 else "N/A"
+                avg_ret = b.get("avg_return_pct")
+                avg_ret_txt = f"{float(avg_ret):+.2f}%" if isinstance(avg_ret, (int, float)) else "-"
                 status_tag = (
                     ("Sufficient" if b.get("sample_sufficient") else "Observational")
                     if en
                     else ("充分样本" if b.get("sample_sufficient") else "观察样本")
                 )
-                rows.append(f"| {skill_label} | {horizon} | {ev} | {hit}/{denom} ({hit_rate}) | {status_tag} |")
+                rows.append(
+                    f"| {skill_label} | {horizon} | {ev} | {hit}/{denom} ({hit_rate}) | {avg_ret_txt} | {status_tag} |"
+                )
 
             if not rows:
                 return
@@ -2695,17 +2827,17 @@ class NotificationService(
                 lines.extend([
                     "## 🏆 Weekly Strategy Win-Rate Scorecard (Friday Review)",
                     "",
-                    "| Strategy | Horizon | Evaluated | Hit Rate | Sample Status |",
-                    "|------|------|------|------|------|",
+                    "| Strategy | Horizon | Evaluated | Hit Rate | Avg Return | Sample Status |",
+                    "|------|------|------|------|------|------|",
                     *rows,
                     "",
                 ])
             else:
                 lines.extend([
-                    "## 🏆 策略胜率追踪（周五复盘）",
+                    "## 🏆 策略胜率追踪（周五复盘 · 含中长线 20d/60d）",
                     "",
-                    "| 策略 | 周期 | 已结算样本 | 方向命中率 | 样本状态 |",
-                    "|------|------|------|------|------|",
+                    "| 策略 | 周期 | 已结算样本 | 方向命中率 | 平均报酬 | 样本状态 |",
+                    "|------|------|------|------|------|------|",
                     *rows,
                     "",
                 ])

@@ -1919,6 +1919,20 @@ class TestAnalyticalQualityUpgrades(unittest.TestCase):
         with patch.object(svc, "_get_history_compare_context", return_value=fake_hist), patch(
             "src.services.skill_opinion_performance_service.SkillOpinionPerformanceService",
             return_value=fake_perf,
+        ), patch.object(
+            svc,
+            "_compute_long_horizon_skill_buckets",
+            return_value=[
+                {
+                    "skill_id": "growth_quality",
+                    "horizon": "20d",
+                    "evaluated": 10,
+                    "hit": 8,
+                    "miss": 2,
+                    "avg_return_pct": 6.45,
+                    "sample_sufficient": False,
+                }
+            ],
         ):
             report = svc.generate_dashboard_report([sample_res], report_date="2026-12-04")
 
@@ -1929,9 +1943,56 @@ class TestAnalyticalQualityUpgrades(unittest.TestCase):
         self.assertIn("进入理想买点区", report)
         self.assertIn("持仓浮盈亏 +25.0%", report)
         self.assertIn("💼 **我的持仓**：成本 120.00｜现价 150.00｜未实现损益 **+25.00%**｜持股 100 股", report)
-        self.assertIn("## 🏆 策略胜率追踪（周五复盘）", report)
-        self.assertIn("| 成长质量 | 5d | 12 | 9/12 (75.0%) | 观察样本 |", report)
-        self.assertIn("| 默认多头趋势 | 10d | 32 | 22/32 (68.8%) | 充分样本 |", report)
+        self.assertIn("## 🏆 策略胜率追踪（周五复盘 · 含中长线 20d/60d）", report)
+        self.assertIn("| 成长质量 | 5d | 12 | 9/12 (75.0%) | - | 观察样本 |", report)
+        self.assertIn("| 成长质量 | 20d | 10 | 8/10 (80.0%) | +6.45% | 观察样本 |", report)
+        self.assertIn("| 默认多头趋势 | 10d | 32 | 22/32 (68.8%) | - | 充分样本 |", report)
+
+        # 3b. Real SQLite verification of _compute_long_horizon_skill_buckets (20d & 60d)
+        import tempfile
+        from datetime import date, datetime, timedelta
+        from src.storage import AnalysisHistory, DatabaseManager, SkillOpinionSampleRecord, StockDaily
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_db = DatabaseManager(db_url=f"sqlite:///{tmpdir}/test_long_horizon.db")
+            start_d = date(2026, 8, 3)
+            with tmp_db.session_scope() as session:
+                hist_row = AnalysisHistory(query_id="q1", code="NVDA", name="NVIDIA", sentiment_score=70)
+                session.add(hist_row)
+                session.flush()
+                # Day 0 close = 100, dips on day 5..10 to 95, rallies to 112 on day 20 and 125 on day 60
+                for idx in range(65):
+                    px = 100.0 if idx == 0 else (95.0 if idx <= 10 else (112.0 if idx == 20 else (125.0 if idx == 60 else 108.0)))
+                    session.add(StockDaily(code="NVDA", date=start_d + timedelta(days=idx), close=px))
+                session.add(
+                    SkillOpinionSampleRecord(
+                        analysis_history_id=hist_row.id,
+                        stock_code="NVDA",
+                        skill_id="growth_quality",
+                        signal="buy",
+                        confidence=0.85,
+                        opinion_created_at=datetime(2026, 8, 3, 12, 0, 0),
+                        sample_schema_version="skill-opinion-sample-v1",
+                    )
+                )
+                session.add(
+                    SkillOpinionSampleRecord(
+                        analysis_history_id=hist_row.id,
+                        stock_code="NVDA",
+                        skill_id="bull_trend",
+                        signal="hold",
+                        confidence=0.60,
+                        opinion_created_at=datetime(2026, 8, 3, 12, 0, 0),
+                        sample_schema_version="skill-opinion-sample-v1",
+                    )
+                )
+            long_b = NotificationService._compute_long_horizon_skill_buckets(db_manager=tmp_db)
+            by_h = {(b["skill_id"], b["horizon"]): b for b in long_b}
+            self.assertEqual(by_h[("growth_quality", "20d")]["hit"], 1)
+            self.assertEqual(by_h[("growth_quality", "20d")]["avg_return_pct"], 12.0)
+            self.assertEqual(by_h[("growth_quality", "60d")]["hit"], 1)
+            self.assertEqual(by_h[("growth_quality", "60d")]["avg_return_pct"], 25.0)
+            self.assertNotIn(("bull_trend", "20d"), by_h)  # hold excluded as observational
 
         # 4. GoogleNewsRSSSearchProvider retries once after HTTP 429
         ok_xml = (
@@ -1947,6 +2008,60 @@ class TestAnalyticalQualityUpgrades(unittest.TestCase):
         self.assertTrue(rss_res.success)
         self.assertEqual(mock_get.call_count, 2)
         self.assertEqual(len(rss_res.results), 1)
+
+        # 5. Live risk_on cross-asset context prevents stale conservative market summary from crushing buy calls
+        from src.daily_market_context_guardrail import apply_daily_market_context_guardrail
+
+        amd_res = AnalysisResult(
+            code="AMD",
+            name="AMD",
+            sentiment_score=74,
+            trend_prediction="看多",
+            operation_advice="买入",
+            decision_type="buy",
+            confidence_level="中",
+            dashboard={
+                "user_holding": {"configured": True, "is_held": True, "avg_cost": 420.33, "unrealized_pnl_pct": 10.32},
+                "core_conclusion": {
+                    "one_sentence": "Waymo合作催化且获105次上修，回踩445美元分批买入",
+                    "position_advice": {
+                        "no_position": "回踩445美元建仓",
+                        "has_position": "成本420.33美元已浮盈10.3%，设430美元移动止盈",
+                    },
+                },
+                "battle_plan": {
+                    "position_strategy": {
+                        "suggested_position": "3成",
+                        "entry_plan": "分批建仓",
+                        "risk_control": "跌破430美元止盈保护",
+                    }
+                },
+            },
+        )
+        stale_mild_ctx = {"region": "us", "summary": "市场结构分化，谨慎观察", "risk_tags": ["conservative"]}
+        live_risk_on = {"risk_appetite": "risk_on"}
+        adj_risk_on = apply_daily_market_context_guardrail(
+            amd_res,
+            daily_market_context=stale_mild_ctx,
+            cross_asset_context=live_risk_on,
+            report_language="zh",
+        )
+        self.assertEqual(adj_risk_on, [])
+        self.assertEqual(amd_res.decision_type, "buy")
+        self.assertEqual(amd_res.sentiment_score, 74)
+
+        # Genuine high_risk crash day still softens buy, but preserves MY_HOLDINGS personalized has_position & risk_control
+        adj_crash = apply_daily_market_context_guardrail(
+            amd_res,
+            daily_market_context={"region": "us", "summary": "大盘高风险退潮", "risk_tags": ["high_risk"]},
+            cross_asset_context={"risk_appetite": "risk_off"},
+            report_language="zh",
+        )
+        self.assertIn("daily_market_context_buy_softened", adj_crash)
+        self.assertEqual(amd_res.decision_type, "hold")
+        self.assertIn("420.33", amd_res.dashboard["core_conclusion"]["position_advice"]["has_position"])
+        self.assertIn("【大盘偏谨慎】", amd_res.dashboard["core_conclusion"]["one_sentence"])
+        self.assertIn("430美元", amd_res.dashboard["battle_plan"]["position_strategy"]["risk_control"])
 
 
 if __name__ == "__main__":

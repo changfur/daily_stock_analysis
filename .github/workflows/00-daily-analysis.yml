@@ -640,14 +640,15 @@ jobs:
                   for row in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
               }
               cutoff_90 = (datetime.now() - timedelta(days=90)).strftime("%Y-%m-%d %H:%M:%S")
-              cutoff_120_date = (datetime.now() - timedelta(days=120)).strftime("%Y-%m-%d")
+              cutoff_120 = (datetime.now() - timedelta(days=120)).strftime("%Y-%m-%d %H:%M:%S")
+              cutoff_180_date = (datetime.now() - timedelta(days=180)).strftime("%Y-%m-%d")
               rules = [
-                  ("analysis_history", "created_at", cutoff_90),
+                  ("analysis_history", "created_at", cutoff_120),
                   ("news_intel", "fetched_at", cutoff_90),
                   ("fundamental_snapshot", "created_at", cutoff_90),
                   ("llm_usage", "called_at", cutoff_90),
                   ("market_sentiment_snapshots", "created_at", cutoff_90),
-                  ("stock_daily", "date", cutoff_120_date),
+                  ("stock_daily", "date", cutoff_180_date),
               ]
               total_deleted = 0
               for table, col, cutoff in rules:
