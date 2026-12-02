@@ -1221,7 +1221,14 @@ class TwInstitutionalFetcher:
             timeout=max(self._timeout, 25),
         )
         resp.raise_for_status()
-        resp.encoding = resp.encoding or "utf-8"
+        # requests defaults charset-less text/* responses to ISO-8859-1 per RFC 2616,
+        # which corrupts UTF-8/Big5 Chinese CSV headers (e.g. TDCC getOD.ashx).
+        raw = getattr(resp, "content", None)
+        if isinstance(raw, (bytes, bytearray)):
+            try:
+                return raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                return raw.decode("cp950", errors="replace")
         return resp.text
 
     # ---------------------------------------- TDCC weekly big-holder distribution (集保大戶)

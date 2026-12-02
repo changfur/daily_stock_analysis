@@ -376,13 +376,22 @@ class NotificationService(
         """Fetch and cache history comparison data for markdown rendering."""
         config = get_config()
         history_compare_n = getattr(config, 'report_history_compare_n', 0)
-        if history_compare_n <= 0 or not results:
+        compact_unchanged = bool(
+            getattr(
+                getattr(self, "_config", None),
+                "report_compact_unchanged",
+                getattr(config, "report_compact_unchanged", False),
+            )
+        )
+        effective_n = max(history_compare_n, 1 if compact_unchanged else 0)
+        self._history_compare_for_compact_only = bool(history_compare_n <= 0 and effective_n > 0)
+        if effective_n <= 0 or not results:
             return {"history_by_code": {}}
 
         report_language = self._get_report_language(results)
 
         cache_key = (
-            history_compare_n,
+            effective_n,
             report_language,
             tuple(sorted((r.code, getattr(r, 'query_id', '') or '') for r in results)),
         )
@@ -400,7 +409,7 @@ class NotificationService(
             codes = list(dict.fromkeys(r.code for r in results))
             history_by_code = get_signal_changes_batch(
                 codes,
-                limit=history_compare_n,
+                limit=effective_n,
                 exclude_query_ids=exclude_ids,
                 report_language=report_language,
             )
@@ -1198,7 +1207,10 @@ class NotificationService(
         lowered = text.lower()
         for prefix in prefixes:
             if lowered.startswith(prefix.lower()):
-                stripped = text[len(prefix):].lstrip(" ：:").strip()
+                remainder = text[len(prefix):].lstrip()
+                if not remainder.startswith((":", "：")):
+                    continue
+                stripped = remainder.lstrip(" ：:").strip()
                 if stripped:
                     return stripped
         return text
@@ -2548,6 +2560,8 @@ class NotificationService(
         report_language: str,
     ) -> None:
         """Append historical signal comparison rows when REPORT_HISTORY_COMPARE_N > 0."""
+        if getattr(self, "_history_compare_for_compact_only", False):
+            return
         if not isinstance(history_items, list) or not history_items:
             return
         rows: List[str] = []
@@ -2709,7 +2723,14 @@ class NotificationService(
             if uh and uh.get("is_held") and isinstance(ts, dict) and ts.get("is_triggered") and ts.get("stop_price"):
                 ts_px = float(ts["stop_price"])
                 cur_val = float(ts.get("current_price") or curr_px or 0.0)
-                if cur_val > 0:
+                uh_pnl = float(uh["unrealized_pnl_pct"]) if uh.get("unrealized_pnl_pct") is not None else None
+                uh_cost = float(uh["avg_cost"]) if uh.get("avg_cost") else None
+                has_profit_to_protect = (
+                    (uh_pnl is not None and uh_pnl > 0)
+                    or (uh_cost is not None and ts_px > uh_cost)
+                    or (uh_cost is not None and cur_val > uh_cost)
+                )
+                if cur_val > 0 and has_profit_to_protect:
                     tags.append(
                         f"Below trailing stop ({cur_val:.2f} vs {ts_px:.2f})"
                         if en
@@ -2768,22 +2789,19 @@ class NotificationService(
         dashboard: Dict[str, Any],
         report_language: str,
     ) -> None:
-        """Render a concise 1-line volatility-based trailing stop reference for held or bullish stocks."""
+        """Render a concise 1-line volatility-based trailing profit-stop reference."""
         if not isinstance(dashboard, dict):
             return
         ts = dashboard.get("trailing_stop")
         if not isinstance(ts, dict) or not ts.get("stop_price"):
             return
         uh = dashboard.get("user_holding") if isinstance(dashboard.get("user_holding"), dict) else None
+        uh_configured = bool(uh and uh.get("configured"))
         is_held = bool(uh and uh.get("is_held"))
         data_persp = dashboard.get("data_perspective") if isinstance(dashboard.get("data_perspective"), dict) else {}
         trend_data = data_persp.get("trend_status") if isinstance(data_persp.get("trend_status"), dict) else {}
         is_bullish = bool(trend_data.get("is_bullish"))
         is_triggered = bool(ts.get("is_triggered"))
-
-        # Show always for held positions; for watchlist stocks only when in an active uptrend above the stop.
-        if not is_held and (not is_bullish or is_triggered):
-            return
 
         stop_px = float(ts["stop_price"])
         high_20d = ts.get("high_20d")
@@ -2791,12 +2809,36 @@ class NotificationService(
         dist_pct = ts.get("distance_pct")
         dist_txt = f"{float(dist_pct):+.1f}%" if dist_pct is not None else ""
         avg_cost = float(uh["avg_cost"]) if (is_held and uh and uh.get("avg_cost")) else None
+        pnl_val = (
+            float(uh["unrealized_pnl_pct"])
+            if (is_held and uh and uh.get("unrealized_pnl_pct") is not None)
+            else None
+        )
+        has_profit_to_protect = (
+            (pnl_val is not None and pnl_val > 0)
+            or (avg_cost is not None and stop_px > avg_cost)
+            or (avg_cost is not None and curr_px is not None and float(curr_px) > avg_cost)
+        )
+
+        # When MY_HOLDINGS is configured, show only for held positions that have profit to protect.
+        # When MY_HOLDINGS is not configured, show for unheld bullish stocks still above the stop.
+        if uh_configured:
+            if not is_held or not has_profit_to_protect:
+                return
+        elif not is_held and (not is_bullish or is_triggered):
+            return
+
+        breach_pct = (
+            abs((float(curr_px) - stop_px) / stop_px * 100.0)
+            if (curr_px is not None and stop_px > 0)
+            else abs(float(dist_pct or 0.0))
+        )
 
         if report_language == "en":
             if is_triggered:
                 curr_txt = f"{float(curr_px):.2f}" if curr_px is not None else "N/A"
                 lines.extend([
-                    f"🛡️ **Trailing Profit Stop Ref**: **{stop_px:.2f}** (20d High {float(high_20d):.2f} volatility stop) | ⚠️ Price {curr_txt} below stop ({dist_txt})",
+                    f"🛡️ **Trailing Profit Stop Ref**: **{stop_px:.2f}** (20d High {float(high_20d):.2f} volatility stop) | ⚠️ Price {curr_txt} is {breach_pct:.1f}% below stop",
                     "",
                 ])
             elif avg_cost is not None and stop_px > avg_cost:
@@ -2813,7 +2855,7 @@ class NotificationService(
             if is_triggered:
                 curr_txt = f"{float(curr_px):.2f}" if curr_px is not None else "N/A"
                 lines.extend([
-                    f"🛡️ **移动停利参考**：**{stop_px:.2f}**（20日高点 {float(high_20d):.2f} 波动保护）｜⚠️ 现价 {curr_txt} 已跌破参考线（{dist_txt}）",
+                    f"🛡️ **移动停利参考**：**{stop_px:.2f}**（20日高点 {float(high_20d):.2f} 波动保护）｜⚠️ 现价 {curr_txt} 已低于参考线 {breach_pct:.1f}%",
                     "",
                 ])
             elif avg_cost is not None and stop_px > avg_cost:
@@ -2930,7 +2972,13 @@ class NotificationService(
                 if pt_parts:
                     meta_parts.append(" / ".join(pt_parts))
 
-            one_sent = str(core.get("one_sentence") or r.analysis_summary or "").strip().replace("\n", " ")
+            one_sent = (
+                str(core.get("one_sentence") or r.analysis_summary or "")
+                .replace("*", "")
+                .replace("`", "")
+                .replace("\n", " ")
+                .strip()
+            )
             if len(one_sent) > 90:
                 one_sent = one_sent[:87].rstrip() + "..."
             sep = " | " if en else "｜"

@@ -5794,10 +5794,27 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                     if isinstance(ts_info, dict) and ts_info.get("stop_price")
                     else None
                 )
+                ts_curr = (
+                    float(ts_info["current_price"])
+                    if isinstance(ts_info, dict) and ts_info.get("current_price")
+                    else (
+                        float(user_holding["current_price"])
+                        if user_holding.get("current_price")
+                        else None
+                    )
+                )
+                has_active_profit_stop = bool(
+                    ts_stop is not None
+                    and ts_stop > 0
+                    and pnl_pct is not None
+                    and float(pnl_pct) > 0
+                    and (ts_curr is None or ts_stop < ts_curr)
+                    and not (isinstance(ts_info, dict) and ts_info.get("is_triggered"))
+                )
                 if english:
                     ts_line = (
                         f"\n- Trailing Stop Reference: **{ts_stop:.2f}** (20d high minus 2.5x ATR; use as profit-protection anchor in plain language if appropriate)"
-                        if ts_stop
+                        if has_active_profit_stop
                         else ""
                     )
                     prompt += f"""
@@ -5808,7 +5825,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 else:
                     ts_line = (
                         f"\n- 移动停利参考价：**{ts_stop:.2f}**（按近20日高点回落 2.5×ATR 测算，若已有浮盈可结合成本作为利润保护参考，正文用白话写出具体价位）"
-                        if ts_stop
+                        if has_active_profit_stop
                         else ""
                     )
                     prompt += f"""
@@ -6440,8 +6457,15 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 _extra_trend_rows_zh.append(f"| ATR(14) 波动率 | {_atr_zh_val} | {_atr_zh_note} |")
             _chandelier_stop = _safe_float(trend.get('chandelier_stop'), default=0.0)
             _high_20d = _safe_float(trend.get('high_20d'), default=0.0)
-            if _chandelier_stop > 0 and _high_20d > 0:
-                _ts_ctx = context.get("trailing_stop") if isinstance(context, dict) else None
+            _ts_ctx = context.get("trailing_stop") if isinstance(context, dict) else None
+            _ts_ref_px = _safe_float(
+                (_ts_ctx.get("current_price") if isinstance(_ts_ctx, dict) else None)
+                or (context.get("realtime", {}).get("price") if isinstance(context.get("realtime"), dict) else None)
+                or (context.get("today", {}).get("close") if isinstance(context.get("today"), dict) else None),
+                default=0.0,
+            )
+            _ts_below_price = (_ts_ref_px <= 0.0) or (_chandelier_stop < _ts_ref_px)
+            if _chandelier_stop > 0 and _high_20d > 0 and _ts_below_price:
                 _ts_dist = _ts_ctx.get("distance_pct") if isinstance(_ts_ctx, dict) else None
                 _ts_dist_en = f" ({float(_ts_dist):+.1f}% vs price)" if _ts_dist is not None else ""
                 _ts_dist_zh = f"（距现价 {float(_ts_dist):+.1f}%）" if _ts_dist is not None else ""

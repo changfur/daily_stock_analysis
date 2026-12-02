@@ -2919,6 +2919,153 @@ class TestP3TaiwanDeepChipAndDailyUx(unittest.TestCase):
         self.assertNotIn("无明显异动标的", report_full)
         self.assertIn("## ⚪ Micron (MU)", report_full)
 
+    def test_p3_recheck_edge_cases(self) -> None:
+        from data_provider.tw_institutional_fetcher import TwInstitutionalFetcher
+        from src.analyzer import AnalysisResult, GeminiAnalyzer
+        from src.formatters import format_telegram_markdown
+        from src.notification import NotificationService
+
+        # 1. TDCC _get_text decodes UTF-8 bytes directly even when requests sets ISO-8859-1
+        utf8_csv_bytes = (
+            "\ufeff資料日期,證券代號,持股分級,人數,股數,占集保庫存數比例%\n"
+            "20261127,2330,15,1520,22000000000,84.50\n"
+        ).encode("utf-8")
+        fake_resp = SimpleNamespace(
+            content=utf8_csv_bytes,
+            encoding="ISO-8859-1",
+            text=utf8_csv_bytes.decode("latin-1"),
+            raise_for_status=lambda: None,
+        )
+        fetcher = TwInstitutionalFetcher(min_request_interval=0.0)
+        with patch("data_provider.tw_institutional_fetcher.requests.get", return_value=fake_resp):
+            decoded = fetcher._get_text("https://smart.tdcc.com.tw/opendata/getOD.ashx?id=1-5")
+        parsed = TwInstitutionalFetcher._parse_tdcc_csv(decoded)
+        self.assertIn("2330", parsed)
+        self.assertAlmostEqual(parsed["2330"]["pct_1000_plus"], 84.50, places=2)
+
+        # 2. Chandelier stop above current price or on underwater holding must NOT enter prompts or profit-stop alerts
+        analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
+        underwater_ctx = {
+            "code": "AMD",
+            "stock_name": "AMD",
+            "date": "2026-12-02",
+            "today": {"close": 150.0, "ma5": 155.0, "ma10": 158.0, "ma20": 160.0, "volume": 10000000},
+            "yesterday": {"close": 152.0},
+            "trend_analysis": {
+                "trend_status": "弱势空头",
+                "ma_alignment": "MA5<MA10<MA20",
+                "trend_strength": 35,
+                "bias_ma5": -3.2,
+                "bias_ma10": -5.1,
+                "volume_status": "量能正常",
+                "volume_trend": "平量",
+                "atr_14": 4.0,
+                "atr_pct": 2.67,
+                "high_20d": 165.0,
+                "chandelier_stop": 155.0,  # > current close 150.0!
+            },
+            "trailing_stop": {
+                "stop_price": 155.0,
+                "high_20d": 165.0,
+                "current_price": 150.0,
+                "distance_pct": 3.33,
+                "is_triggered": True,
+            },
+            "user_holding": {
+                "configured": True,
+                "is_held": True,
+                "avg_cost": 168.0,
+                "current_price": 150.0,
+                "unrealized_pnl_pct": -10.71,
+            },
+        }
+        uw_prompt = analyzer._format_prompt(underwater_ctx, "AMD", report_language="zh")
+        self.assertNotIn("移动停利参考价", uw_prompt)
+
+        svc = NotificationService.__new__(NotificationService)
+        svc._config = SimpleNamespace(report_compact_unchanged=True)
+        svc._report_show_llm_model = False
+        svc._report_summary_only = False
+        svc._history_compare_cache = {}
+        svc._history_compare_for_compact_only = False
+
+        # Underwater held stock: no trailing-profit-stop callout & no trailing-stop highlight spam
+        uw_lines: list[str] = []
+        svc._append_trailing_stop_callout(uw_lines, underwater_ctx, "zh")
+        self.assertEqual(uw_lines, [])
+        uw_res = AnalysisResult(
+            code="AMD", name="AMD", sentiment_score=45, trend_prediction="看空",
+            operation_advice="持有", decision_type="hold", current_price=150.0, report_language="zh",
+            dashboard={
+                "user_holding": underwater_ctx["user_holding"],
+                "trailing_stop": underwater_ctx["trailing_stop"],
+            },
+        )
+        uw_hl: list[str] = []
+        svc._append_actionable_highlights(uw_hl, [uw_res], {}, "zh")
+        self.assertNotIn("跌破移动停利参考", "\n".join(uw_hl))
+
+        # Explicitly unheld watchlist stock when MY_HOLDINGS configured: no trailing-stop callout even if bullish
+        unheld_bull_lines: list[str] = []
+        svc._append_trailing_stop_callout(
+            unheld_bull_lines,
+            {
+                "user_holding": {"configured": True, "is_held": False},
+                "data_perspective": {"trend_status": {"is_bullish": True}},
+                "trailing_stop": {"stop_price": 120.0, "high_20d": 135.0, "current_price": 130.0, "distance_pct": -7.7, "is_triggered": False},
+            },
+            "zh",
+        )
+        self.assertEqual(unheld_bull_lines, [])
+
+        # Profitable held stock that breached stop displays intuitive "低于参考线 X.X%" (not "+X.X%")
+        breach_profit_lines: list[str] = []
+        svc._append_trailing_stop_callout(
+            breach_profit_lines,
+            {
+                "user_holding": {"configured": True, "is_held": True, "avg_cost": 100.0, "unrealized_pnl_pct": 18.0},
+                "trailing_stop": {"stop_price": 120.0, "high_20d": 130.0, "current_price": 118.0, "distance_pct": 1.69, "is_triggered": True},
+            },
+            "zh",
+        )
+        breach_txt = "\n".join(breach_profit_lines)
+        self.assertIn("已低于参考线 1.7%", breach_txt)
+        self.assertNotIn("(+", breach_txt)
+
+        # 3. Telegram formatter preserves inline backticks and @@...@@ placeholders while escaping bare snake_case
+        tg_out = format_telegram_markdown("`growth_quality` @@DSA_TELEGRAM_LINK_0@@ foo_bar [Source](https://example.org)")
+        self.assertIn("`growth_quality`", tg_out)
+        self.assertIn("@@DSA_TELEGRAM_LINK_0@@", tg_out)
+        self.assertIn("foo\\_bar", tg_out)
+
+        # 4. _strip_redundant_prefix requires colon & compact summary strips bold markers before truncation
+        self.assertEqual(
+            svc._strip_redundant_prefix("Holding steady above MA20", ("Holding",)),
+            "Holding steady above MA20",
+        )
+        self.assertEqual(
+            svc._strip_redundant_prefix("Holding: keep core position", ("Holding",)),
+            "keep core position",
+        )
+        long_bold = AnalysisResult(
+            code="MU", name="Micron", sentiment_score=55, trend_prediction="震荡",
+            operation_advice="观望", decision_type="hold", current_price=100.0, report_language="zh",
+            dashboard={
+                "core_conclusion": {
+                    "one_sentence": "价格围绕均线震荡整理，关注关键支撑位 **95.00** 与上方压力位 **112.50**，短期等待明确放量方向后再考虑介入" + "A" * 40,
+                },
+            },
+        )
+        compact_lines: list[str] = []
+        svc._append_compact_unchanged_section(
+            compact_lines, [long_bold], history_by_code={}, labels={}, report_language="zh"
+        )
+        summary_line = [ln for ln in compact_lines if "Micron (MU)" in ln][0]
+        # Only the name wrapper **Micron (MU)** should contain asterisks; truncated tail has zero stray '*'
+        tail_part = summary_line.split(" — ", 1)[1]
+        self.assertNotIn("*", tail_part)
+        self.assertNotIn("`", tail_part)
+
 
 if __name__ == "__main__":
     unittest.main()
