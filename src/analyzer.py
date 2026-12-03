@@ -4738,6 +4738,35 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 target_ps = target_bp.setdefault("position_strategy", {})
                 if isinstance(target_ps, dict):
                     target_ps["risk_control"] = new_risk_ctrl.strip()
+            old_stop_val = ps.get("stop_loss")
+            new_stop_val = cand_ps.get("stop_loss")
+            checklist_items = target_bp.get("action_checklist")
+            if (
+                isinstance(checklist_items, list)
+                and isinstance(old_stop_val, (int, float))
+                and isinstance(new_stop_val, (int, float))
+                and abs(float(old_stop_val) - float(new_stop_val)) > 1e-6
+            ):
+                old_num_variants = sorted(
+                    {
+                        f"{float(old_stop_val):.2f}",
+                        f"{float(old_stop_val):g}",
+                    },
+                    key=len,
+                    reverse=True,
+                )
+                old_pat = re.compile(
+                    r"(?<![0-9.])(?:" + "|".join(re.escape(v) for v in old_num_variants) + r")(?![0-9.])"
+                )
+                new_stop_fmt = f"{float(new_stop_val):.2f}"
+                stop_kw = ("止损", "止損", "stop", "防守", "防线", "防線")
+                synced_checklist = []
+                for item in checklist_items:
+                    if isinstance(item, str) and any(kw in item.lower() for kw in stop_kw):
+                        synced_checklist.append(old_pat.sub(new_stop_fmt, item))
+                    else:
+                        synced_checklist.append(item)
+                target_bp["action_checklist"] = synced_checklist
 
         new_has_pos = parsed.get("has_position")
         if isinstance(new_has_pos, str) and new_has_pos.strip() and new_has_pos.strip().upper() != "N/A":

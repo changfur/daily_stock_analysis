@@ -2972,13 +2972,29 @@ class NotificationService(
                 if pt_parts:
                     meta_parts.append(" / ".join(pt_parts))
 
-            one_sent = (
-                str(core.get("one_sentence") or r.analysis_summary or "")
+            raw_one = (
+                str(core.get("one_sentence") or "")
                 .replace("*", "")
                 .replace("`", "")
                 .replace("\n", " ")
                 .strip()
             )
+            bare_labels = {
+                signal_text.lower(),
+                "观望", "觀望", "持有", "买入", "買入", "卖出", "賣出", "减仓", "減倉",
+                "wait", "hold", "buy", "sell", "watch", "reduce",
+            }
+            if not raw_one or raw_one.lower() in bare_labels:
+                fallback_sum = (
+                    str(r.analysis_summary or "")
+                    .replace("*", "")
+                    .replace("`", "")
+                    .replace("\n", " ")
+                    .strip()
+                )
+                one_sent = fallback_sum or raw_one
+            else:
+                one_sent = raw_one
             if len(one_sent) > 90:
                 one_sent = one_sent[:87].rstrip() + "..."
             sep = " | " if en else "｜"

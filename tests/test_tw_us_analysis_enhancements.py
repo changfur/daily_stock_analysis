@@ -3066,6 +3066,68 @@ class TestP3TaiwanDeepChipAndDailyUx(unittest.TestCase):
         self.assertNotIn("*", tail_part)
         self.assertNotIn("`", tail_part)
 
+        # 5. Compact summary falls back to analysis_summary when guardrail softened one_sentence to bare '观望'
+        bare_softened = AnalysisResult(
+            code="ANT", name="Anthropic, PBC", sentiment_score=52, trend_prediction="看多",
+            operation_advice="观望", decision_type="hold", current_price=111.78, report_language="zh",
+            analysis_summary="Anthropic 基本面呈现爆发式成长，短线建议等待回踩 100.73 美元支撑位分批布局。",
+            dashboard={"core_conclusion": {"one_sentence": "观望"}},
+        )
+        ant_compact: list[str] = []
+        svc._append_compact_unchanged_section(
+            ant_compact, [bare_softened], history_by_code={}, labels={}, report_language="zh"
+        )
+        ant_line = [ln for ln in ant_compact if "Anthropic, PBC (ANT)" in ln][0]
+        self.assertIn("基本面呈现爆发式成长", ant_line)
+        self.assertFalse(ant_line.endswith(" — 观望"))
+
+        # 6. Conflict topic localization covers expectation_vs_price
+        from src.report_language import localize_strategy_conflict_description
+        self.assertEqual(localize_strategy_conflict_description("expectation_vs_price", "zh"), "预期重估与股价节奏分歧")
+
+        # 7. Sniper repair syncs stale stop-loss price inside stop-related action_checklist items
+        repaired_res = AnalysisResult(
+            code="MRVL", name="Marvell", sentiment_score=45, trend_prediction="震荡",
+            operation_advice="减仓", decision_type="sell", current_price=153.92, report_language="zh",
+            dashboard={
+                "data_perspective": {
+                    "price_sanity": {
+                        "inverted": True,
+                        "stop_loss": 135.0,
+                        "ideal_buy": 130.0,
+                        "warnings": ["stop_loss_above_ideal_buy"],
+                    }
+                },
+                "battle_plan": {
+                    "sniper_points": {
+                        "ideal_buy": "130.00 美元",
+                        "secondary_buy": "125.00 美元",
+                        "stop_loss": "135.00 美元",
+                        "take_profit": "174.53 美元",
+                    },
+                    "position_strategy": {"risk_control": "跌破 135.00 止损"},
+                    "action_checklist": [
+                        "✅ 检查项1：量价观察",
+                        "✅ 检查项5：仓位与止损计划明确（已设定 135.00 美元止损及减仓计划）",
+                    ],
+                },
+            },
+        )
+        fake_repair_json = (
+            '{"ideal_buy":"135.00 美元","secondary_buy":"128.00 美元",'
+            '"stop_loss":"120.00 美元","take_profit":"174.53 美元",'
+            '"risk_control":"以 120.00 美元作为防守底线"}'
+        )
+        with patch.object(analyzer, "generate_text", return_value=fake_repair_json):
+            ok = analyzer.repair_inverted_sniper_points(
+                repaired_res,
+                {"code": "MRVL", "stock_name": "Marvell", "today": {"close": 153.92}},
+            )
+        self.assertTrue(ok)
+        cl = repaired_res.dashboard["battle_plan"]["action_checklist"]
+        self.assertIn("120.00 美元止损", cl[1])
+        self.assertNotIn("135.00", cl[1])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1139,6 +1139,36 @@ def localize_strategy_conflict_description(conflict_type: Any, language: Optiona
             "en": "Technical vs. sentiment divergence",
             "ko": "기술적 지표와 시장 심리 괴리",
         },
+        "expectation_vs_price": {
+            "zh": "预期重估与股价节奏分歧",
+            "en": "Expectation vs. price action divergence",
+            "ko": "기대치 재평가와 주가 흐름 괴리",
+        },
+        "valuation_vs_growth": {
+            "zh": "估值与成长节奏分歧",
+            "en": "Valuation vs. growth divergence",
+            "ko": "밸류에이션과 성장 속도 괴리",
+        },
+        "growth_vs_valuation": {
+            "zh": "成长与估值水平分歧",
+            "en": "Growth vs. valuation divergence",
+            "ko": "성장과 밸류에이션 수준 괴리",
+        },
+        "earnings_vs_guidance": {
+            "zh": "当季业绩与前瞻指引分歧",
+            "en": "Earnings vs. forward guidance divergence",
+            "ko": "실적과 가이던스 괴리",
+        },
+        "momentum_vs_fundamental": {
+            "zh": "短期动能与基本面分歧",
+            "en": "Momentum vs. fundamental divergence",
+            "ko": "단기 모멘텀과 펀더멘털 괴리",
+        },
+        "macro_vs_fundamental": {
+            "zh": "宏观环境与个股基本面分歧",
+            "en": "Macro backdrop vs. stock fundamentals divergence",
+            "ko": "거시 환경과 개별 펀더멘털 괴리",
+        },
     }
     localized = translations.get(key.lower(), {}) or translations.get(key, {})
     return localized.get(lang) or localized.get("zh") or key
