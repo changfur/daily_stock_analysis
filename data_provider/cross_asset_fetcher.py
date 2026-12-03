@@ -346,26 +346,10 @@ class CrossAssetFetcher:
         )
 
     @staticmethod
-    def _fetch_yf_series(symbol: str, trade_date: date) -> Optional[Tuple[date, float, float]]:
-        """Return (as_of, last_close, prev_close) or None; may raise.
-
-        ``trade_date`` is the analysis target date (the pipeline's
-        ``effective_daily_bar_date``). OR-COR-d20b0d9f: only bars on/before
-        the target may be selected — the previous last-row-of-5d selection
-        let a bar AFTER the target (e.g. Monday data while the target is last
-        Friday, or a frozen run targeting a past date) masquerade as fresh
-        target-day context and then vote / enter the prompt.
-        """
-
-        import yfinance as yf
-
-        if isinstance(trade_date, datetime):
-            trade_date = trade_date.date()
-        elif not isinstance(trade_date, date):
-            trade_date = date.today()
-
-        ticker = yf.Ticker(symbol)
-        history = ticker.history(period="5d", auto_adjust=False)
+    def _extract_yf_bar_pair(
+        history: Any,
+        trade_date: date,
+    ) -> Optional[Tuple[Optional[date], float, float, int]]:
         if history is None or getattr(history, "empty", True) or "Close" not in history:
             return None
         close = history["Close"].dropna()
@@ -386,7 +370,53 @@ class CrossAssetFetcher:
             return None
         if last <= 0:
             return None
-        return as_of, last, prev
+        return as_of, last, prev, len(close)
+
+    @staticmethod
+    def _fetch_yf_series(symbol: str, trade_date: date) -> Optional[Tuple[date, float, float]]:
+        """Return (as_of, last_close, prev_close) or None; may raise.
+
+        ``trade_date`` is the analysis target date (the pipeline's
+        ``effective_daily_bar_date``). OR-COR-d20b0d9f: only bars on/before
+        the target may be selected — the previous last-row-of-5d selection
+        let a bar AFTER the target (e.g. Monday data while the target is last
+        Friday, or a frozen run targeting a past date) masquerade as fresh
+        target-day context and then vote / enter the prompt.
+        """
+
+        import yfinance as yf
+
+        if isinstance(trade_date, datetime):
+            trade_date = trade_date.date()
+        elif not isinstance(trade_date, date):
+            trade_date = date.today()
+
+        ticker = yf.Ticker(symbol)
+        primary = CrossAssetFetcher._extract_yf_bar_pair(
+            ticker.history(period="5d", auto_adjust=False),
+            trade_date,
+        )
+        # Yahoo Finance CDN sometimes lags on range=5d right after close (e.g. ^TWII
+        # at 16:05-16:25 Taipei) while range=2d already serves today's settled bar.
+        if primary is None or (primary[0] is not None and primary[0] < trade_date):
+            try:
+                fallback = CrossAssetFetcher._extract_yf_bar_pair(
+                    ticker.history(period="2d", auto_adjust=False),
+                    trade_date,
+                )
+            except Exception:
+                fallback = None
+            if fallback is not None:
+                if primary is None:
+                    return fallback[0], fallback[1], fallback[2]
+                fb_as_of, fb_last, fb_prev, fb_len = fallback
+                if fb_as_of is not None and (primary[0] is None or fb_as_of > primary[0]):
+                    if fb_len == 1 and primary[1] > 0:
+                        fb_prev = primary[1]
+                    return fb_as_of, fb_last, fb_prev
+        if primary is None:
+            return None
+        return primary[0], primary[1], primary[2]
 
     # ------------------------------------------------------------------
     # Budget / quality helpers

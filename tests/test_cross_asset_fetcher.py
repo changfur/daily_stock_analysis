@@ -581,3 +581,31 @@ class TestBudgetExceededSurfacesTimeout:
             assert item.status == "error"
             assert item.error == "timeout"
             _assert_quadruple(item)
+
+    def test_2d_fallback_rescues_lagged_5d_bar_after_close(self):
+        import pandas as pd
+
+        frame_5d = pd.DataFrame(
+            {"Close": [41540.04, 41252.01]},
+            index=pd.DatetimeIndex(["2026-12-01", "2026-12-02"]),
+        )
+        frame_2d = pd.DataFrame(
+            {"Close": [41252.01, 42043.09]},
+            index=pd.DatetimeIndex(["2026-12-02", "2026-12-03"]),
+        )
+        stub = SimpleNamespace(
+            Ticker=lambda symbol: SimpleNamespace(
+                history=lambda period=None, auto_adjust=None: (
+                    frame_2d if period == "2d" else frame_5d
+                )
+            )
+        )
+        with patch.dict(sys.modules, {"yfinance": stub}):
+            series = CrossAssetFetcher._fetch_yf_series("^TWII", date(2026, 12, 3))
+
+        assert series is not None
+        as_of, last, prev = series
+        assert as_of == date(2026, 12, 3)
+        assert last == pytest.approx(42043.09)
+        assert prev == pytest.approx(41252.01)
+

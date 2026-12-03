@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [修复] 台股实盘巡检修复：集保大户（TDCC）主端点切换为海外可达的官方 `opendata.tdcc.com.tw/getOD.ashx?id=1-5`（保留 `smart.tdcc.com.tw` 作备援）并收敛连接超时与 45 秒全市场失败负缓存避免批量重试卡顿；`CrossAssetFetcher._fetch_yf_series` 在 `period="5d"` 日线落后于目标交易日时自动补查 `period="2d"` 消除盘后 CDN 缓存延迟导致的跨资产 `risk_off` 误判；`localize_strategy_conflict_description` 补齐 `technical_vs_macro` 等映射与通用 `<维度A>_vs_<维度B>` 拆解兜底。
 - [改进] 细节打磨（来自美股实盘巡检）：折叠摘要在 `core_conclusion.one_sentence` 被大盘护栏软化为裸词「观望」时自动回退至 `analysis_summary` 保留实质结论；补齐 `expectation_vs_price` / `valuation_vs_growth` / `earnings_vs_guidance` 等多策略分歧中文化；`repair_inverted_sniper_points` 自修成功后同步更新 `action_checklist` 止损项中的旧止损价，避免清单数字与修正后止损位不一致。
 - [修复] 修复 P3-1 / P3-4 与 Telegram Markdown 转义的边界隐患：`TwInstitutionalFetcher._get_text` 直接对原始字节以 `utf-8-sig`（回退 `cp950`）解码避免无 charset 表头的集保 CSV 踩中 `requests` 的 `ISO-8859-1` 乱码陷阱；吊灯移动停利改为仅在参考价低于现价且持仓有浮盈（或停利价高于成本）时注入 Prompt 与渲染提醒，配置 `MY_HOLDINGS` 时不对空仓观察股显示停利线并将跌破文案修正为直观的「已低于参考线 X.X%」；`escape_telegram_non_link_markdown_chars` 优先保留行内反引号与 `@@...@@` 占位符；`_strip_redundant_prefix` 要求冒号分隔避免误截英文 `Holding ...` 句子，折叠摘要截断前剥离 `*`/`` ` `` 并支持在 `REPORT_HISTORY_COMPARE_N=0` 时独立运行。
 - [新功能] 台股筹码纵深升级（P3-1，免 Key、全市场单次缓存且严格 fail-open）：`TwInstitutionalFetcher` 新增集保结算所每周大户持股分布（`TDCC getOD.ashx?id=1-5`，聚合 400 张/1000 张以上大户占比与总股东人数，并在本地 SQLite 新增 `tw_tdcc_weekly` 轻表自动追踪跨周增减 `wow_400_pp`/`wow_1000_pp`）与证交所 `TWT93U` 借券卖出余额（法人实际已卖出空方压力及当日卖出/还券净变动，午后运行自动标注 `T-1`），同步双语注入分析 Prompt 与报告筹码摘要，并于 `00-daily-analysis.yml` 加入 `tw_tdcc_weekly` 365 天保留清理规则。

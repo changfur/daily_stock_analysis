@@ -3128,6 +3128,22 @@ class TestP3TaiwanDeepChipAndDailyUx(unittest.TestCase):
         self.assertIn("120.00 美元止损", cl[1])
         self.assertNotIn("135.00", cl[1])
 
+        # 8. TDCC uses opendata.tdcc.com.tw primary URL and skips duplicate retries via negative cache
+        from data_provider import tw_institutional_fetcher as tw_mod
+        self.assertEqual(tw_mod._TDCC_URL, "https://opendata.tdcc.com.tw/getOD.ashx?id=1-5")
+        fail_fetcher = TwInstitutionalFetcher(min_request_interval=0.0)
+        with patch("data_provider.tw_institutional_fetcher.requests.get", side_effect=OSError("unreachable")) as mock_get:
+            self.assertIsNone(fail_fetcher.get_tdcc_distribution("2330.TW"))
+            self.assertEqual(mock_get.call_count, 2)  # primary + fallback once
+            # Immediate second stock in same batch skips via 45s negative cache (0 extra network calls)
+            self.assertIsNone(fail_fetcher.get_tdcc_distribution("2454.TW"))
+            self.assertEqual(mock_get.call_count, 2)
+
+        # 9. Conflict localization covers technical_vs_macro and generic <dimA>_vs_<dimB> pairs
+        self.assertEqual(localize_strategy_conflict_description("technical_vs_macro", "zh"), "技术面与宏观环境分歧")
+        self.assertEqual(localize_strategy_conflict_description("chip_vs_valuation", "zh"), "筹码面与估值分歧")
+        self.assertEqual(localize_strategy_conflict_description("chip_vs_valuation", "en"), "Chip flow vs. valuation divergence")
+
 
 if __name__ == "__main__":
     unittest.main()

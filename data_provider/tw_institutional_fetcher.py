@@ -48,7 +48,8 @@ _MI_MARGN_URL = "https://www.twse.com.tw/rwd/zh/marginTrading/MI_MARGN"
 _TPEX_MARGIN_URL = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_margin_balance"
 _TWSE_MONTHLY_REV_URL = "https://openapi.twse.com.tw/v1/opendata/t187ap05_L"
 _TPEX_MONTHLY_REV_URL = "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap05_O"
-_TDCC_URL = "https://smart.tdcc.com.tw/opendata/getOD.ashx?id=1-5"
+_TDCC_URL = "https://opendata.tdcc.com.tw/getOD.ashx?id=1-5"
+_TDCC_FALLBACK_URL = "https://smart.tdcc.com.tw/opendata/getOD.ashx?id=1-5"
 _TWT93U_URL = "https://www.twse.com.tw/rwd/zh/marginTrading/TWT93U"
 _TWT93U_LEGACY_URL = "https://www.twse.com.tw/exchangeReport/TWT93U"
 _COUNT_WITH_LIMIT_RE = re.compile(r"^\s*([\d,]+)\s*(?:\(\s*([\d,]+)\s*\))?\s*$")
@@ -1214,11 +1215,13 @@ class TwInstitutionalFetcher:
 
     def _get_text(self, url: str, params: Optional[dict] = None) -> str:
         self._throttle()
+        connect_timeout = min(max(float(self._timeout), 1.0), 6.0)
+        read_timeout = max(float(self._timeout), 25.0)
         resp = requests.get(
             url,
             params=params,
             headers={"User-Agent": _UA, "Accept": "text/csv,text/plain,*/*"},
-            timeout=max(self._timeout, 25),
+            timeout=(connect_timeout, read_timeout),
         )
         resp.raise_for_status()
         # requests defaults charset-less text/* responses to ISO-8859-1 per RFC 2616,
@@ -1236,7 +1239,8 @@ class TwInstitutionalFetcher:
         """Return latest weekly TDCC 400+/1000+ lot big-holder ratio for ``.TW`` / ``.TWO``.
 
         Source (keyless Taiwan Depository & Clearing Corp open-data CSV, whole-market cached):
-          - ``https://smart.tdcc.com.tw/opendata/getOD.ashx?id=1-5``
+          - ``https://opendata.tdcc.com.tw/getOD.ashx?id=1-5`` (primary)
+          - ``https://smart.tdcc.com.tw/opendata/getOD.ashx?id=1-5`` (fallback)
 
         The feed only carries the latest published week; week-over-week deltas are computed
         by persisting weekly snapshots in SQLite (``DatabaseManager.upsert_and_get_tdcc_wow``).
@@ -1258,6 +1262,7 @@ class TwInstitutionalFetcher:
 
     def _whole_market_tdcc(self) -> Dict[str, dict]:
         key = ("tw_tdcc", None)
+        neg_key = ("tw_tdcc_neg", None)
         cached = self._read_cache(key)
         if cached is not None:
             return cached
@@ -1266,20 +1271,36 @@ class TwInstitutionalFetcher:
             cached = self._read_cache(key)
             if cached is not None:
                 return cached
+            with self._lock:
+                neg_at = self._cache_at.get(neg_key)
+                if neg_at is not None and (time.time() - neg_at) < 45.0:
+                    logger.info("[tw-tdcc] recent whole-market failure cached -> skip retry, fail-open")
+                    return {}
             if not self._breaker.is_available(breaker_key):
                 logger.info("[tw-tdcc] circuit OPEN -> skip fetch, fail-open")
                 return {}
-            try:
-                raw_csv = self._get_text(_TDCC_URL)
-            except Exception as exc:
-                self._breaker.record_failure(breaker_key, str(exc))
-                raise
+            raw_csv = None
+            last_exc: Optional[Exception] = None
+            for candidate_url in (_TDCC_URL, _TDCC_FALLBACK_URL):
+                try:
+                    raw_csv = self._get_text(candidate_url)
+                    if raw_csv:
+                        break
+                except Exception as exc:
+                    last_exc = exc
+                    logger.info("[tw-tdcc] endpoint failed url=%s: %s", candidate_url, exc)
+            if raw_csv is None and last_exc is not None:
+                self._breaker.record_failure(breaker_key, str(last_exc))
+                with self._lock:
+                    self._cache_at[neg_key] = time.time()
+                raise last_exc
             self._breaker.record_success(breaker_key)
-            table_out = self._parse_tdcc_csv(raw_csv)
+            table_out = self._parse_tdcc_csv(raw_csv or "")
             if table_out:
                 with self._lock:
                     self._cache[key] = table_out
                     self._cache_at[key] = time.time()
+                    self._cache_at.pop(neg_key, None)
             return table_out
 
     @classmethod

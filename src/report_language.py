@@ -1169,9 +1169,55 @@ def localize_strategy_conflict_description(conflict_type: Any, language: Optiona
             "en": "Macro backdrop vs. stock fundamentals divergence",
             "ko": "거시 환경과 개별 펀더멘털 괴리",
         },
+        "technical_vs_macro": {
+            "zh": "技术面与宏观环境分歧",
+            "en": "Technical vs. macro backdrop divergence",
+            "ko": "기술적 지표와 거시 환경 괴리",
+        },
+        "macro_vs_technical": {
+            "zh": "宏观环境与技术面分歧",
+            "en": "Macro backdrop vs. technical divergence",
+            "ko": "거시 환경과 기술적 지표 괴리",
+        },
     }
-    localized = translations.get(key.lower(), {}) or translations.get(key, {})
-    return localized.get(lang) or localized.get("zh") or key
+    lower_key = key.lower()
+    localized = translations.get(lower_key, {}) or translations.get(key, {})
+    if localized:
+        return localized.get(lang) or localized.get("zh") or key
+    if "_vs_" in lower_key:
+        left_raw, right_raw = lower_key.split("_vs_", 1)
+        dim_labels = {
+            "technical": {"zh": "技术面", "en": "Technical", "ko": "기술적 지표"},
+            "fundamental": {"zh": "基本面", "en": "Fundamental", "ko": "펀더멘털"},
+            "macro": {"zh": "宏观环境", "en": "Macro backdrop", "ko": "거시 환경"},
+            "valuation": {"zh": "估值", "en": "Valuation", "ko": "밸류에이션"},
+            "growth": {"zh": "成长", "en": "Growth", "ko": "성장"},
+            "sentiment": {"zh": "市场情绪", "en": "Sentiment", "ko": "시장 심리"},
+            "momentum": {"zh": "短期动能", "en": "Momentum", "ko": "단기 모멘텀"},
+            "expectation": {"zh": "市场预期", "en": "Expectation", "ko": "시장 기대"},
+            "price": {"zh": "股价节奏", "en": "Price action", "ko": "주가 흐름"},
+            "earnings": {"zh": "当季业绩", "en": "Earnings", "ko": "실적"},
+            "guidance": {"zh": "前瞻指引", "en": "Guidance", "ko": "가이던스"},
+            "chip": {"zh": "筹码面", "en": "Chip flow", "ko": "수급"},
+            "flow": {"zh": "资金流向", "en": "Capital flow", "ko": "자금 흐름"},
+            "liquidity": {"zh": "流动性", "en": "Liquidity", "ko": "유동성"},
+            "volatility": {"zh": "波动率", "en": "Volatility", "ko": "변동성"},
+            "risk": {"zh": "风控约束", "en": "Risk constraint", "ko": "리스크 제약"},
+            "short_term": {"zh": "短线节奏", "en": "Short-term", "ko": "단기 흐름"},
+            "long_term": {"zh": "中长线趋势", "en": "Long-term", "ko": "중장기 추세"},
+            "policy": {"zh": "政策面", "en": "Policy", "ko": "정책"},
+            "industry": {"zh": "产业景气", "en": "Sector cycle", "ko": "업황"},
+            "sector": {"zh": "板块景气", "en": "Sector", "ko": "섹터"},
+        }
+        left_map = dim_labels.get(left_raw)
+        right_map = dim_labels.get(right_raw)
+        if left_map and right_map:
+            if lang == "en":
+                return f"{left_map['en']} vs. {right_map['en'].lower()} divergence"
+            if lang == "ko":
+                return f"{left_map['ko']}·{right_map['ko']} 괴리"
+            return f"{left_map['zh']}与{right_map['zh']}分歧"
+    return key
 
 
 def normalize_strategy_synthesis_payload(value: Any) -> Dict[str, Any]:
