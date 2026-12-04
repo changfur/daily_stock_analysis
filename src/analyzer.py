@@ -103,6 +103,8 @@ from src.schemas.decision_action import build_action_fields, normalize_decision_
 from src.schemas.decision_scale import (
     CANONICAL_DECISION_SCALE_PROMPT_EN,
     CANONICAL_DECISION_SCALE_PROMPT_ZH,
+    extract_decision_guardrail_reason,
+    score_action_conflicts_without_guardrail,
     score_band_metadata,
 )
 from src.schemas.report_schema import AnalysisReportSchema
@@ -1298,14 +1300,16 @@ def _extract_positive_finite_float(value: Any) -> Optional[float]:
 _SNIPER_NUMBER = r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)"
 _SNIPER_GROUPED_NUMBER = re.compile(r"(?<![\d.,，])\d{1,3}(?:[,，]\d{3})+(?!\d)")
 _SNIPER_CURRENCY_PRICE = re.compile(
-    rf"(?:(?<![-\d.])[$¥￥₩€£]\s*({_SNIPER_NUMBER})|"
+    rf"(?:(?<![-\d.])(?:US\$|HK\$|NT\$|[$¥￥₩€£])\s*({_SNIPER_NUMBER})|"
     rf"(?<![A-Za-z\d_.+-])({_SNIPER_NUMBER})\s*"
-    r"(?:(?:USD|HKD|TWD|CNY|JPY|KRW|EUR|GBP)\b|US\$|HK\$|NT\$|元|¥|￥|円|₩))",
+    r"(?:(?:USD|HKD|TWD|CNY|JPY|KRW|EUR|GBP)\b|US\$|HK\$|NT\$|"
+    r"美元|美金|港币|港元|港幣|新台币|新台幣|台币|台幣|人民币|人民幣|日元|日圆|日圓|韩元|韓元|欧元|歐元|英镑|英鎊|元|¥|￥|円|₩))",
     re.IGNORECASE,
 )
 _SNIPER_PRICE_REFERENCE = r"MA\s*\d+\b|\b(?:spot(?: price)?|current price)\b|现价|当前价"
 _SNIPER_PRICE_LABEL = re.compile(
-    r"^(?:stop[-\s]loss|(?:ideal|secondary)\s+(?:entry|buy(?:\s+point)?)|(?:take[-\s]profit|target))\s*[:：]\s*",
+    r"^(?:stop[-\s]loss|(?:ideal|secondary)\s+(?:entry|buy(?:\s+point)?)|(?:take[-\s]profit|target)|"
+    r"止[损損][位价價]|(?:理想|次[优優])(?:[买買]入?[点點]|入[场場]位)|目[标標]位|止盈[位价價])\s*[:：]\s*",
     re.IGNORECASE,
 )
 
@@ -7671,11 +7675,54 @@ Output the complete Decision Dashboard in JSON format."""
                     report_language, en='Technical data', zh='技术面数据', ko='기술적 데이터')),
                 success=True,
             )
-            return populate_decision_action_fields(
+            result = populate_decision_action_fields(
                 result,
                 explicit_action=explicit_action,
                 align_with_score=False,
             )
+            # When the LLM explicitly outputs hold/watch alongside a directional score
+            # (e.g. score=63 + action="hold" + one_sentence explaining why not to chase)
+            # but leaves guardrail_reason empty, backfill it from the model's own
+            # narrative so downstream display layers do not silently flip "持有" to "买入".
+            if (
+                isinstance(result.dashboard, dict)
+                and not extract_decision_guardrail_reason(
+                    {
+                        "guardrail_reason": guardrail_reason,
+                        "dashboard": result.dashboard,
+                    }
+                )
+                and score_action_conflicts_without_guardrail(
+                    score=result.sentiment_score,
+                    action=result.action,
+                    guardrail_reason=None,
+                )
+            ):
+                core_conclusion = result.dashboard.get("core_conclusion")
+                phase_decision = result.dashboard.get("phase_decision")
+                inferred_reason = next(
+                    (
+                        str(candidate).strip()
+                        for candidate in (
+                            core_conclusion.get("one_sentence")
+                            if isinstance(core_conclusion, dict)
+                            else None,
+                            phase_decision.get("confidence_reason")
+                            if isinstance(phase_decision, dict)
+                            else None,
+                            result.risk_warning,
+                        )
+                        if isinstance(candidate, str) and candidate.strip()
+                    ),
+                    "",
+                )
+                if inferred_reason:
+                    score_calibration = result.dashboard.get("decision_score_calibration")
+                    if not isinstance(score_calibration, dict):
+                        score_calibration = {}
+                        result.dashboard["decision_score_calibration"] = score_calibration
+                    score_calibration.setdefault("guardrail_reason", inferred_reason[:160])
+            return result
                 
         except json.JSONDecodeError as e:
             logger.warning(f"JSON parse failed: {e}, marking parse failed")

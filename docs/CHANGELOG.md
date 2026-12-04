@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [修复] 美股实盘巡检修复：`GeminiAnalyzer._parse_response` 在模型明确给出 `持有/观望` 与方向性评分（如 `60-79` 分）却漏填 `guardrail_reason` 时，自动从模型自身一句话决策／置信理由／风险提示回填至 `decision_score_calibration.guardrail_reason`，防止展示层与异动栏把「持有」静默翻转为「买入」；`_SNIPER_CURRENCY_PRICE` 与 `_SNIPER_PRICE_LABEL` 补齐中文货币词（`美元/港元/新台币/日元/韩元/人民币`）与中文前缀（`止损位：`/`理想入场位：`等），修复含百分比风险说明的海外标的止损价在 `price_sanity` 中抽取为 `None` 的漏检隐患。
 - [修复] 台股实盘巡检修复：集保大户（TDCC）主端点切换为海外可达的官方 `opendata.tdcc.com.tw/getOD.ashx?id=1-5`（保留 `smart.tdcc.com.tw` 作备援）并收敛连接超时与 45 秒全市场失败负缓存避免批量重试卡顿；`CrossAssetFetcher._fetch_yf_series` 在 `period="5d"` 日线落后于目标交易日时自动补查 `period="2d"` 消除盘后 CDN 缓存延迟导致的跨资产 `risk_off` 误判；`localize_strategy_conflict_description` 补齐 `technical_vs_macro` 等映射与通用 `<维度A>_vs_<维度B>` 拆解兜底。
 - [改进] 细节打磨（来自美股实盘巡检）：折叠摘要在 `core_conclusion.one_sentence` 被大盘护栏软化为裸词「观望」时自动回退至 `analysis_summary` 保留实质结论；补齐 `expectation_vs_price` / `valuation_vs_growth` / `earnings_vs_guidance` 等多策略分歧中文化；`repair_inverted_sniper_points` 自修成功后同步更新 `action_checklist` 止损项中的旧止损价，避免清单数字与修正后止损位不一致。
 - [修复] 修复 P3-1 / P3-4 与 Telegram Markdown 转义的边界隐患：`TwInstitutionalFetcher._get_text` 直接对原始字节以 `utf-8-sig`（回退 `cp950`）解码避免无 charset 表头的集保 CSV 踩中 `requests` 的 `ISO-8859-1` 乱码陷阱；吊灯移动停利改为仅在参考价低于现价且持仓有浮盈（或停利价高于成本）时注入 Prompt 与渲染提醒，配置 `MY_HOLDINGS` 时不对空仓观察股显示停利线并将跌破文案修正为直观的「已低于参考线 X.X%」；`escape_telegram_non_link_markdown_chars` 优先保留行内反引号与 `@@...@@` 占位符；`_strip_redundant_prefix` 要求冒号分隔避免误截英文 `Holding ...` 句子，折叠摘要截断前剥离 `*`/`` ` `` 并支持在 `REPORT_HISTORY_COMPARE_N=0` 时独立运行。

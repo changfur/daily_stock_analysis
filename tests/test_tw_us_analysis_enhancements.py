@@ -3144,6 +3144,64 @@ class TestP3TaiwanDeepChipAndDailyUx(unittest.TestCase):
         self.assertEqual(localize_strategy_conflict_description("chip_vs_valuation", "zh"), "筹码面与估值分歧")
         self.assertEqual(localize_strategy_conflict_description("chip_vs_valuation", "en"), "Chip flow vs. valuation divergence")
 
+        # 10. Explicit hold/watch with directional score and empty guardrail_reason backfills narrative reason
+        #     so display layer does not silently flip "持有" into "买入"
+        import json as _json
+        from src.schemas.decision_action import display_operation_advice_for_result
+        goog_json = _json.dumps(
+            {
+                "stock_name": "Alphabet Inc.",
+                "sentiment_score": 63,
+                "trend_prediction": "震荡",
+                "operation_advice": "持有",
+                "decision_type": "hold",
+                "action": "hold",
+                "guardrail_reason": "",
+                "confidence_level": "中",
+                "dashboard": {
+                    "core_conclusion": {
+                        "one_sentence": "短线缩量企稳，空仓者暂不追高等待回踩确认。",
+                    }
+                },
+            },
+            ensure_ascii=False,
+        )
+        analyzer._get_runtime_config = lambda: SimpleNamespace(report_language="zh")
+        parsed_goog = analyzer._parse_response(goog_json, "GOOG", "Alphabet Inc.")
+        self.assertEqual(parsed_goog.operation_advice, "持有")
+        self.assertEqual(
+            parsed_goog.dashboard["decision_score_calibration"]["guardrail_reason"],
+            "短线缩量企稳，空仓者暂不追高等待回踩确认。",
+        )
+        self.assertEqual(display_operation_advice_for_result(parsed_goog, report_language="zh"), "持有")
+
+        # 11. Sniper price sanity extracts Chinese-currency stop-loss even when parentheses include % risk
+        from src.analyzer import validate_sniper_price_sanity
+        spcx_res = AnalysisResult(
+            code="SPCX",
+            name="SpaceX",
+            sentiment_score=58,
+            trend_prediction="震荡",
+            operation_advice="观望",
+            decision_type="hold",
+            current_price=138.74,
+            report_language="zh",
+            dashboard={
+                "battle_plan": {
+                    "sniper_points": {
+                        "ideal_buy": "理想入场位：134.00 美元（回踩MA10支撑）",
+                        "secondary_buy": "次优入场位：136.20 美元（回踩MA20确认）",
+                        "stop_loss": "止损位：127.50 美元（跌破近期结构低点，约7.8%风险）",
+                        "take_profit": "目标位：147.60 美元（前期高点）",
+                    }
+                }
+            },
+        )
+        validate_sniper_price_sanity(spcx_res, {"today": {"close": 138.74}}, emit_log=False)
+        ps = spcx_res.dashboard["data_perspective"]["price_sanity"]
+        self.assertAlmostEqual(ps["stop_loss"], 127.50, places=2)
+        self.assertFalse(ps["inverted"])
+
 
 if __name__ == "__main__":
     unittest.main()
