@@ -1957,9 +1957,9 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
 （解读成交额、涨跌停结构、市场宽度和风险偏好）
 
 ### 五、消息催化
-（结合近三日新闻，提炼真正影响明日交易的催化或扰动）
+（结合近三日新闻，提炼真正影响下一交易日的催化或扰动）
 
-### 六、明日交易计划
+### 六、下一交易日计划
 （给出进攻/均衡/防守结论、仓位区间、关注方向、回避方向和一个触发失效条件）
 
 ### 七、风险提示
@@ -1984,12 +1984,12 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             )
             add_section("资金与情绪", funds_hint)
         news_hint = (
-            "（结合近三日新闻、指数表现与法人资金流向，提炼真正影响明日交易的催化或扰动；不要推断未提供的板块榜数据）"
+            "（结合近三日新闻、指数表现与法人资金流向，提炼真正影响下一交易日的催化或扰动；不要推断未提供的板块榜数据）"
             if has_tw_stats
-            else "（结合近三日新闻和指数表现，提炼真正影响明日交易的催化或扰动；不要推断未提供的资金流、市场宽度或板块榜）"
+            else "（结合近三日新闻和指数表现，提炼真正影响下一交易日的催化或扰动；不要推断未提供的资金流、市场宽度或板块榜）"
         )
         add_section("消息催化", news_hint)
-        add_section("明日交易计划", "（给出进攻/均衡/防守结论、仓位区间、关注方向、回避方向和一个触发失效条件）")
+        add_section("下一交易日计划", "（给出进攻/均衡/防守结论、仓位区间、关注方向、回避方向和一个触发失效条件）")
         add_section("风险提示", "（列出需要关注的风险点；最后补充“建议仅供参考，不构成投资建议”。）")
         return "\n\n".join(sections)
 
@@ -2208,6 +2208,22 @@ Concept lagging: {bottom_concepts_text if bottom_concepts_text else "N/A"}"""
             else "报告要像交易员盘后工作台：先给结论，再按指数、新闻催化和计划展开"
         )
 
+        next_trading_date_zh = ""
+        next_trading_date_en = ""
+        try:
+            from datetime import date as _date
+            from src.core.trading_calendar import get_next_trading_date
+
+            _overview_dt = _date.fromisoformat(str(overview.date or "").strip()[:10])
+            _next_dt = get_next_trading_date(self.region, _overview_dt)
+            if _next_dt is not None:
+                _wd_zh = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")[_next_dt.weekday()]
+                _wd_en = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")[_next_dt.weekday()]
+                next_trading_date_zh = f"\n下一交易日：{_next_dt.isoformat()}（{_wd_zh}）"
+                next_trading_date_en = f"\nNext trading day: {_next_dt.isoformat()} ({_wd_en})"
+        except Exception:
+            pass
+
         if review_language == "en":
             report_title = self._get_review_title(overview.date).removeprefix("## ").strip()
             return f"""You are a professional {self._get_market_scope_name('en')} analyst. Please produce a concise market recap report based on the data below.
@@ -2218,6 +2234,7 @@ Concept lagging: {bottom_concepts_text if bottom_concepts_text else "N/A"}"""
 - No code blocks
 - Use emoji sparingly in headings (at most one per heading)
 - The entire fixed shell, headings, guidance, and conclusion must be in {shell_language_label}
+- For forward-looking plans and triggers, always refer to the next trading day rather than assuming tomorrow is open
 {data_boundary_requirement}
 
 ---
@@ -2225,7 +2242,7 @@ Concept lagging: {bottom_concepts_text if bottom_concepts_text else "N/A"}"""
 # Today's Market Data
 
 ## Date
-{overview.date}
+{overview.date}{next_trading_date_en}
 
 ## Major Indices
 {indices_placeholder}
@@ -2272,6 +2289,7 @@ Output the report content directly, no extra commentary.
 - emoji 仅在标题处少量使用（每个标题最多1个）
 - {workflow_hint}
 - 不要重复列出已由系统注入的表格数据；正文负责解释表格背后的含义
+- 涉及后续开盘计划与观察条件时统一写“下一交易日”（若上方给出了具体下一交易日日期请直接使用），不要写“明日”或休市日期
 {data_boundary_requirement}
 
 ---
@@ -2279,7 +2297,7 @@ Output the report content directly, no extra commentary.
 # 今日市场数据
 
 ## 日期
-{overview.date}
+{overview.date}{next_trading_date_zh}
 
 ## 主要指数
 {indices_placeholder}
@@ -2303,7 +2321,7 @@ Output the report content directly, no extra commentary.
 
 ## {zh_report_title}
 
-> 一句话给出今日市场状态、核心矛盾和明日优先观察方向。
+> 一句话给出今日市场状态、核心矛盾和下一交易日优先观察方向。
 
 ### 一、盘面总览
 （{market_summary_hint}）

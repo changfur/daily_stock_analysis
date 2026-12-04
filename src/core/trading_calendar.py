@@ -99,6 +99,7 @@ class MarketPhaseContext:
     is_partial_bar: Optional[bool]
     minutes_to_open: Optional[int] = None
     minutes_to_close: Optional[int] = None
+    next_trading_date: Optional[date] = None
     trigger_source: str = "system"
     analysis_intent: str = "auto"
     warnings: List[str] = field(default_factory=list)
@@ -111,6 +112,9 @@ class MarketPhaseContext:
             "market_local_time": self.market_local_time.isoformat(),
             "session_date": self.session_date.isoformat(),
             "effective_daily_bar_date": self.effective_daily_bar_date.isoformat(),
+            "next_trading_date": (
+                self.next_trading_date.isoformat() if self.next_trading_date else None
+            ),
             "is_trading_day": self.is_trading_day,
             "is_market_open_now": self.is_market_open_now,
             "is_partial_bar": self.is_partial_bar,
@@ -598,12 +602,19 @@ def build_market_phase_context(
     if minutes_calendar_error:
         _add_warning_code(warnings, "calendar_error")
 
+    next_trading_date = (
+        get_next_trading_date(market, market_now.date())
+        if market in MARKET_EXCHANGE
+        else None
+    )
+
     return MarketPhaseContext(
         market=market,
         phase=phase,
         market_local_time=market_now,
         session_date=market_now.date(),
         effective_daily_bar_date=effective_daily_bar_date,
+        next_trading_date=next_trading_date,
         is_trading_day=is_trading_day,
         is_market_open_now=is_market_open_now,
         is_partial_bar=is_partial_bar,

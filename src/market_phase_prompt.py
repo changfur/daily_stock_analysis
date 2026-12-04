@@ -93,11 +93,29 @@ def _format_en(ctx: Dict[str, Any], phase: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+_WEEKDAY_ZH = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+_WEEKDAY_EN = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def _format_iso_date_with_weekday(value: Any, *, lang: str) -> str:
+    text = _string_value(value)
+    if not text:
+        return ""
+    try:
+        from datetime import date as _date
+        parsed = _date.fromisoformat(text[:10])
+    except ValueError:
+        return text
+    weekday_label = _WEEKDAY_EN[parsed.weekday()] if lang == "en" else _WEEKDAY_ZH[parsed.weekday()]
+    return f"{parsed.isoformat()} ({weekday_label})" if lang == "en" else f"{parsed.isoformat()}（{weekday_label}）"
+
+
 def _metadata_lines_zh(ctx: Dict[str, Any]) -> List[str]:
     items: List[str] = []
     market = _string_value(ctx.get("market"))
     market_time = _string_value(ctx.get("market_local_time"))
     effective_date = _string_value(ctx.get("effective_daily_bar_date"))
+    next_trading_date = _format_iso_date_with_weekday(ctx.get("next_trading_date"), lang="zh")
     minutes_to_open = _int_like(ctx.get("minutes_to_open"))
     minutes_to_close = _int_like(ctx.get("minutes_to_close"))
 
@@ -107,6 +125,8 @@ def _metadata_lines_zh(ctx: Dict[str, Any]) -> List[str]:
         items.append(f"- 市场本地时间：{market_time}")
     if effective_date:
         items.append(f"- 最新可复用完整日线日期：{effective_date}")
+    if next_trading_date:
+        items.append(f"- 下一交易日：{next_trading_date}")
     if minutes_to_open is not None:
         items.append(f"- 距常规开盘约 {minutes_to_open} 分钟。")
     if minutes_to_close is not None:
@@ -119,6 +139,7 @@ def _metadata_lines_en(ctx: Dict[str, Any]) -> List[str]:
     market = _string_value(ctx.get("market"))
     market_time = _string_value(ctx.get("market_local_time"))
     effective_date = _string_value(ctx.get("effective_daily_bar_date"))
+    next_trading_date = _format_iso_date_with_weekday(ctx.get("next_trading_date"), lang="en")
     minutes_to_open = _int_like(ctx.get("minutes_to_open"))
     minutes_to_close = _int_like(ctx.get("minutes_to_close"))
 
@@ -128,6 +149,8 @@ def _metadata_lines_en(ctx: Dict[str, Any]) -> List[str]:
         items.append(f"- Market-local time: {market_time}")
     if effective_date:
         items.append(f"- Latest reusable complete daily bar date: {effective_date}")
+    if next_trading_date:
+        items.append(f"- Next trading day: {next_trading_date}")
     if minutes_to_open is not None:
         items.append(f"- About {minutes_to_open} minutes until the regular session opens.")
     if minutes_to_close is not None:
@@ -138,6 +161,12 @@ def _metadata_lines_en(ctx: Dict[str, Any]) -> List[str]:
 def _phase_rule_zh(ctx: Dict[str, Any], phase: str) -> str:
     effective_date = _string_value(ctx.get("effective_daily_bar_date"))
     date_hint = f"（{effective_date}）" if effective_date else ""
+    next_trading_date = _format_iso_date_with_weekday(ctx.get("next_trading_date"), lang="zh")
+    next_day_hint = (
+        f" 后续开盘观察与下次检查时间一律使用下一交易日（{next_trading_date}），不要写“明日开盘”或休市日期。"
+        if next_trading_date
+        else ""
+    )
 
     if phase == "premarket":
         return (
@@ -154,15 +183,24 @@ def _phase_rule_zh(ctx: Dict[str, Any], phase: str) -> str:
             base += " 临近收盘时应更偏向收盘前风险控制和是否隔夜持仓。"
         return base
     if phase == "postmarket":
-        return "常规交易时段已结束，可以保留完整交易日复盘语义。"
+        return f"常规交易时段已结束，可以保留完整交易日复盘语义。{next_day_hint}"
     if phase == "non_trading":
-        return f"当前不是交易日或属于强制运行，只能基于上一完整交易日{date_hint}和已知事件分析，不得伪造今日盘中走势。"
+        return (
+            f"当前不是交易日或属于强制运行，只能基于上一完整交易日{date_hint}和已知事件分析，不得伪造今日盘中走势。"
+            f"{next_day_hint}"
+        )
     return "当前市场阶段不可可靠推断，不要补全不存在的盘中或盘前事实，结论需保持保守。"
 
 
 def _phase_rule_en(ctx: Dict[str, Any], phase: str) -> str:
     effective_date = _string_value(ctx.get("effective_daily_bar_date"))
     date_hint = f" ({effective_date})" if effective_date else ""
+    next_trading_date = _format_iso_date_with_weekday(ctx.get("next_trading_date"), lang="en")
+    next_day_hint = (
+        f" Reference the next trading day ({next_trading_date}) for next check times and watch conditions rather than assuming tomorrow is open."
+        if next_trading_date
+        else ""
+    )
 
     if phase == "premarket":
         return (
@@ -179,11 +217,11 @@ def _phase_rule_en(ctx: Dict[str, Any], phase: str) -> str:
             base += " Near the close, emphasize end-of-day risk control and overnight-position decisions."
         return base
     if phase == "postmarket":
-        return "The regular session has ended, so a complete-session recap style is acceptable."
+        return f"The regular session has ended, so a complete-session recap style is acceptable.{next_day_hint}"
     if phase == "non_trading":
         return (
             f"This is a non-trading day or forced run. Use the latest complete daily bar{date_hint} and known events; "
-            "do not invent today's intraday movement."
+            f"do not invent today's intraday movement.{next_day_hint}"
         )
     return "The market phase cannot be inferred reliably. Do not invent pre-market or intraday facts, and keep conclusions conservative."
 

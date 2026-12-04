@@ -3202,6 +3202,32 @@ class TestP3TaiwanDeepChipAndDailyUx(unittest.TestCase):
         self.assertAlmostEqual(ps["stop_loss"], 127.50, places=2)
         self.assertFalse(ps["inverted"])
 
+        # 12. Friday postmarket injects Monday next_trading_date and market review unifies 下一交易日 wording
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        from src.core.trading_calendar import build_market_phase_context
+        from src.market_analyzer import MarketAnalyzer, MarketOverview
+        from src.market_phase_prompt import format_market_phase_prompt_section
+
+        fri_ctx = build_market_phase_context(
+            market="tw",
+            current_time=datetime(2026, 12, 4, 16, 36, tzinfo=ZoneInfo("Asia/Taipei")),
+        ).to_dict()
+        self.assertEqual(fri_ctx["next_trading_date"], "2026-12-07")
+        zh_phase = format_market_phase_prompt_section(fri_ctx, report_language="zh")
+        en_phase = format_market_phase_prompt_section(fri_ctx, report_language="en")
+        self.assertIn("下一交易日：2026-12-07（周一）", zh_phase)
+        self.assertIn("不要写“明日开盘”", zh_phase)
+        self.assertIn("Next trading day: 2026-12-07 (Mon)", en_phase)
+        self.assertEqual(re.findall(r"[\u4e00-\u9fff]", en_phase), [])
+
+        tw_review_prompt = MarketAnalyzer(region="tw")._build_review_prompt(
+            MarketOverview(date="2026-12-04"), []
+        )
+        self.assertIn("下一交易日：2026-12-07（周一）", tw_review_prompt)
+        self.assertIn("下一交易日计划", tw_review_prompt)
+        self.assertNotIn("明日交易计划", tw_review_prompt)
+
 
 if __name__ == "__main__":
     unittest.main()
