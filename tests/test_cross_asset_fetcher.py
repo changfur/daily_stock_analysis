@@ -609,3 +609,53 @@ class TestBudgetExceededSurfacesTimeout:
         assert last == pytest.approx(42043.09)
         assert prev == pytest.approx(41252.01)
 
+    def test_us_symbol_skips_2d_refetch_when_prior_weekday_is_expected(self):
+        import pandas as pd
+
+        frame_5d = pd.DataFrame(
+            {"Close": [9800.0, 9626.8]},
+            index=pd.DatetimeIndex(["2026-12-01", "2026-12-02"]),
+        )
+        calls = []
+
+        def _history(period=None, auto_adjust=None):
+            calls.append(period)
+            return frame_5d
+
+        stub = SimpleNamespace(Ticker=lambda symbol: SimpleNamespace(history=_history))
+        with (
+            patch.dict(sys.modules, {"yfinance": stub}),
+            patch.object(
+                CrossAssetFetcher,
+                "_expected_latest_bar_date",
+                return_value=date(2026, 12, 2),
+            ),
+        ):
+            series = CrossAssetFetcher._fetch_yf_series("^SOX", date(2026, 12, 3))
+
+        assert series is not None
+        assert series[0] == date(2026, 12, 2)
+        assert calls == ["5d"]  # zero wasted 2d call before US market closes
+
+    def test_2d_fallback_rescues_5d_exception(self):
+        import pandas as pd
+
+        frame_2d = pd.DataFrame(
+            {"Close": [41252.01, 42043.09]},
+            index=pd.DatetimeIndex(["2026-12-02", "2026-12-03"]),
+        )
+
+        def _history(period=None, auto_adjust=None):
+            if period == "5d":
+                raise RuntimeError("5d transient error")
+            return frame_2d
+
+        stub = SimpleNamespace(Ticker=lambda symbol: SimpleNamespace(history=_history))
+        with patch.dict(sys.modules, {"yfinance": stub}):
+            series = CrossAssetFetcher._fetch_yf_series("^TWII", date(2026, 12, 3))
+
+        assert series is not None
+        assert series[0] == date(2026, 12, 3)
+        assert series[1] == pytest.approx(42043.09)
+
+

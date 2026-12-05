@@ -874,19 +874,24 @@ def _format_telegram_markdown_unprotected(content: str) -> str:
 
 
 def escape_telegram_non_link_markdown_chars(content: str) -> str:
-    """Escape unlinked '[' and intra-identifier '_' in Telegram legacy Markdown.
+    """Escape unlinked '[' and bare '_' in Telegram legacy Markdown.
 
     Preserves inline code spans (Telegram legacy Markdown does not unescape
     backslashes inside backticks), ``@@...@@`` internal placeholders, and valid
-    ``http(s)://`` Markdown links.
+    ``http(s)://`` Markdown links (while escaping underscores inside link labels
+    so unmatched '_' cannot force Telegram HTTP 400 plain-text fallback).
     """
+    def _replace(match: re.Match) -> str:
+        if match.group("keep") is not None:
+            return match.group("keep")
+        if match.group("link") is not None:
+            safe_label = match.group("label").replace("_", r"\_")
+            return f"[{safe_label}]({match.group('url')})"
+        return "\\" + match.group()
+
     return re.sub(
-        r'(?P<keep>`[^`\n]+`|@@[A-Za-z0-9_]+@@|\[[^\]]+\]\(https?://[^)]+\))|(?P<bracket>\[)|(?P<under>(?<=[A-Za-z0-9])_(?=[A-Za-z0-9]))',
-        lambda match: (
-            match.group("keep")
-            if match.group("keep") is not None
-            else "\\" + match.group()
-        ),
+        r'(?P<keep>`[^`\n]+`|@@[A-Za-z0-9_]+@@)|(?P<link>\[(?P<label>[^\]]+)\]\((?P<url>https?://[^)]+)\))|(?P<bracket>\[)|(?P<under>_)',
+        _replace,
         content,
     )
 

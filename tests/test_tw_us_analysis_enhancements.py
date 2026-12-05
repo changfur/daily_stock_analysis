@@ -2522,11 +2522,11 @@ class TestAuditFixesRegression(unittest.TestCase):
         self.assertIn("• 台湾加权指数：最新 41252.01｜涨跌幅 🔴 -0.69%", tg_out)
         self.assertNotIn("N/A", tg_out)
 
-        # 2. Snake_case underscores escaped outside links while preserving links and intentional italics
+        # 2. Bare underscores escaped outside code spans and URLs while preserving links
         md_u = "Low: institutional_divergence (_note_) [link](https://example.com/a_b_c)"
         esc_u = escape_telegram_non_link_markdown_chars(md_u)
         self.assertIn("institutional\\_divergence", esc_u)
-        self.assertIn("(_note_)", esc_u)
+        self.assertIn("(\\_note\\_)", esc_u)
         self.assertIn("[link](https://example.com/a_b_c)", esc_u)
 
         # 3. Conflict description and institutional participant localization
@@ -3304,6 +3304,140 @@ class TestP3TaiwanDeepChipAndDailyUx(unittest.TestCase):
         self.assertIn("已跌破 20 日高点移动停利参考线（**491.76**）", amd_zh)
         self.assertIn("strictly between avg cost (420.33) and current price", amd_en)
         self.assertEqual(re.findall(r"[\u4e00-\u9fff]", amd_en), [])
+
+        # 14. P1-1: notification.py trailing-stop requires BOTH in-profit AND stop > avg_cost
+        #     (a) slight profit (+3%) but stop (97) < cost (100) -> hidden
+        #     (b) former high pushed stop (110) > cost (100) but now underwater (-5%, curr=95) -> hidden & no highlight spam
+        low_stop_lines: list[str] = []
+        svc._append_trailing_stop_callout(
+            low_stop_lines,
+            {
+                "user_holding": {"configured": True, "is_held": True, "avg_cost": 100.0, "unrealized_pnl_pct": 3.0},
+                "trailing_stop": {"stop_price": 97.0, "high_20d": 105.0, "current_price": 103.0, "distance_pct": -5.8, "is_triggered": False},
+            },
+            "zh",
+        )
+        self.assertEqual(low_stop_lines, [])
+
+        fallen_underwater_dash = {
+            "user_holding": {"configured": True, "is_held": True, "avg_cost": 100.0, "current_price": 95.0, "unrealized_pnl_pct": -5.0},
+            "trailing_stop": {"stop_price": 110.0, "high_20d": 125.0, "current_price": 95.0, "distance_pct": 15.8, "is_triggered": True},
+        }
+        fallen_lines: list[str] = []
+        svc._append_trailing_stop_callout(fallen_lines, fallen_underwater_dash, "zh")
+        self.assertEqual(fallen_lines, [])
+        fallen_hl: list[str] = []
+        svc._append_actionable_highlights(
+            fallen_hl,
+            [
+                AnalysisResult(
+                    code="AMD", name="AMD", sentiment_score=45, trend_prediction="看空",
+                    operation_advice="持有", decision_type="hold", current_price=95.0, report_language="zh",
+                    dashboard=fallen_underwater_dash,
+                )
+            ],
+            {},
+            "zh",
+        )
+        self.assertNotIn("跌破移动停利参考", "\n".join(fallen_hl))
+
+        # 15. P1-2: <40 bearish watch stock & >=80 buy-typo must NOT get guardrail_reason auto-backfill
+        bear_watch_json = _json.dumps(
+            {
+                "stock_name": "WeakCo",
+                "sentiment_score": 25,
+                "trend_prediction": "看空",
+                "operation_advice": "观望",
+                "decision_type": "hold",
+                "action": "watch",
+                "guardrail_reason": "",
+                "confidence_level": "中",
+                "dashboard": {"core_conclusion": {"one_sentence": "均线空头破位下跌，空仓切勿接刀。"}},
+            },
+            ensure_ascii=False,
+        )
+        parsed_bear = analyzer._parse_response(bear_watch_json, "WEAK", "WeakCo")
+        self.assertNotIn("decision_score_calibration", parsed_bear.dashboard)
+        self.assertEqual(display_operation_advice_for_result(parsed_bear, report_language="zh"), "减仓")
+
+        bull_typo_json = _json.dumps(
+            {
+                "stock_name": "StrongCo",
+                "sentiment_score": 82,
+                "trend_prediction": "看多",
+                "operation_advice": "持有",
+                "decision_type": "buy",
+                "action": "hold",
+                "guardrail_reason": "",
+                "confidence_level": "高",
+                "dashboard": {"core_conclusion": {"one_sentence": "放量突破建议积极买入。"}},
+            },
+            ensure_ascii=False,
+        )
+        parsed_typo = analyzer._parse_response(bull_typo_json, "STRG", "StrongCo")
+        self.assertNotIn("decision_score_calibration", parsed_typo.dashboard)
+
+        # 16. P2-1: TDCC falls back to secondary endpoint if primary returns HTTP 200 HTML page,
+        #     and caches empty parse failures in negative cache
+        html_resp = SimpleNamespace(content=b"<html>Maintenance</html>", text="<html>Maintenance</html>", raise_for_status=lambda: None)
+        good_csv_resp = SimpleNamespace(content=utf8_csv_bytes, text="", raise_for_status=lambda: None)
+        fb_fetcher = TwInstitutionalFetcher(min_request_interval=0.0)
+        with patch("data_provider.tw_institutional_fetcher.requests.get", side_effect=[html_resp, good_csv_resp]) as m_tdcc:
+            tdcc_rec = fb_fetcher.get_tdcc_distribution("2330.TW")
+            self.assertIsNotNone(tdcc_rec)
+            self.assertEqual(m_tdcc.call_count, 2)
+
+        empty_fetcher = TwInstitutionalFetcher(min_request_interval=0.0)
+        with patch("data_provider.tw_institutional_fetcher.requests.get", return_value=html_resp) as m_empty:
+            self.assertIsNone(empty_fetcher.get_tdcc_distribution("2330.TW"))
+            self.assertEqual(m_empty.call_count, 2)
+            # Negative cache prevents second stock from re-fetching HTML maintenance page
+            self.assertIsNone(empty_fetcher.get_tdcc_distribution("2454.TW"))
+            self.assertEqual(m_empty.call_count, 2)
+
+        # 17. P2-2: PREMARKET on a trading day keeps today as next_trading_date
+        pre_ctx = build_market_phase_context(
+            market="tw",
+            current_time=datetime(2026, 12, 4, 8, 30, tzinfo=ZoneInfo("Asia/Taipei")),
+        ).to_dict()
+        self.assertEqual(pre_ctx["phase"], "premarket")
+        self.assertEqual(pre_ctx["next_trading_date"], "2026-12-04")
+
+        # 18. P2-3 & P2-4: sniper price handles hyphen ranges, prefix currency codes, bare pre-paren prices,
+        #     and checklist sync handles comma-grouped and 1-decimal stop-loss numbers
+        from src.analyzer import _extract_sniper_price_only
+        self.assertAlmostEqual(_extract_sniper_price_only("180-185 美元（约4%空间）", {}), 185.0, places=2)
+        self.assertAlmostEqual(_extract_sniper_price_only("TWD1,020（约5%缓冲）", {}), 1020.0, places=2)
+        self.assertAlmostEqual(_extract_sniper_price_only("跌破 185.00（约 -4% 缓冲）", {}), 185.0, places=2)
+
+        comma_res = AnalysisResult(
+            code="2330.TW", name="TSMC", sentiment_score=55, trend_prediction="震荡",
+            operation_advice="观望", decision_type="hold", current_price=1100.0, report_language="zh",
+            dashboard={
+                "data_perspective": {
+                    "price_sanity": {"inverted": True, "stop_loss": 1050.0, "ideal_buy": 1040.0, "warnings": ["stop_loss_above_ideal_buy"]}
+                },
+                "battle_plan": {
+                    "sniper_points": {"ideal_buy": "1040 元", "secondary_buy": "1020 元", "stop_loss": "1050 元", "take_profit": "1200 元"},
+                    "action_checklist": ["✅ 检查项5：跌破 1,050 元严格止损", "✅ 检查项6：止损位 1050.0 元"],
+                },
+            },
+        )
+        with patch.object(
+            analyzer,
+            "generate_text",
+            return_value='{"ideal_buy":"1040 元","secondary_buy":"1020 元","stop_loss":"990.00 元","take_profit":"1200 元"}',
+        ):
+            self.assertTrue(analyzer.repair_inverted_sniper_points(comma_res, {"code": "2330.TW", "today": {"close": 1100.0}}))
+        cl_comma = comma_res.dashboard["battle_plan"]["action_checklist"]
+        self.assertIn("990.00", cl_comma[0])
+        self.assertIn("990.00", cl_comma[1])
+
+        # 19. P2-5: Telegram escapes underscores inside link labels and bare underscores (including CJK boundaries)
+        tg_link = format_telegram_markdown("[Yahoo_Finance](https://example.org/a_b) MA20_支撑 tail_")
+        self.assertIn("[Yahoo\\_Finance](https://example.org/a_b)", tg_link)
+        self.assertIn("MA20\\_支撑", tg_link)
+        self.assertIn("tail\\_", tg_link)
 
 
 if __name__ == "__main__":

@@ -372,6 +372,33 @@ class CrossAssetFetcher:
             return None
         return as_of, last, prev, len(close)
 
+    _US_SESSION_SYMBOLS = frozenset({"^GSPC", "^SOX", "^IXIC", "^DJI", "^VIX", "^TNX"})
+
+    @classmethod
+    def _expected_latest_bar_date(cls, symbol: str, trade_date: date) -> date:
+        """Expected latest settled daily bar date for ``symbol`` as of ``trade_date``.
+
+        During Asia afternoon runs (e.g. TW 16:34 Taipei = 03:34 US Eastern), US
+        benchmarks (^SOX/^GSPC/^VIX/^TNX) have not closed for ``trade_date`` yet,
+        so their latest settled bar is the prior weekday. Avoiding a 2d re-fetch
+        in that window saves 4 redundant Yahoo calls against the 8s market budget.
+        """
+        if symbol not in cls._US_SESSION_SYMBOLS:
+            return trade_date
+        try:
+            from zoneinfo import ZoneInfo
+
+            us_now = datetime.now(ZoneInfo("America/New_York"))
+            us_today = us_now.date()
+            if trade_date > us_today or (trade_date == us_today and us_now.hour < 16):
+                cursor = trade_date - timedelta(days=1)
+                while cursor.weekday() >= 5:
+                    cursor -= timedelta(days=1)
+                return cursor
+        except Exception:
+            pass
+        return trade_date
+
     @staticmethod
     def _fetch_yf_series(symbol: str, trade_date: date) -> Optional[Tuple[date, float, float]]:
         """Return (as_of, last_close, prev_close) or None; may raise.
@@ -392,13 +419,21 @@ class CrossAssetFetcher:
             trade_date = date.today()
 
         ticker = yf.Ticker(symbol)
-        primary = CrossAssetFetcher._extract_yf_bar_pair(
-            ticker.history(period="5d", auto_adjust=False),
-            trade_date,
-        )
+        primary = None
+        primary_exc: Optional[Exception] = None
+        try:
+            primary = CrossAssetFetcher._extract_yf_bar_pair(
+                ticker.history(period="5d", auto_adjust=False),
+                trade_date,
+            )
+        except Exception as exc:
+            primary_exc = exc
+
+        expected_date = CrossAssetFetcher._expected_latest_bar_date(symbol, trade_date)
         # Yahoo Finance CDN sometimes lags on range=5d right after close (e.g. ^TWII
         # at 16:05-16:25 Taipei) while range=2d already serves today's settled bar.
-        if primary is None or (primary[0] is not None and primary[0] < trade_date):
+        if primary is None or (primary[0] is not None and primary[0] < expected_date):
+            fallback = None
             try:
                 fallback = CrossAssetFetcher._extract_yf_bar_pair(
                     ticker.history(period="2d", auto_adjust=False),
@@ -415,6 +450,8 @@ class CrossAssetFetcher:
                         fb_prev = primary[1]
                     return fb_as_of, fb_last, fb_prev
         if primary is None:
+            if primary_exc is not None:
+                raise primary_exc
             return None
         return primary[0], primary[1], primary[2]
 

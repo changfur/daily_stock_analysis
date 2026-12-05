@@ -1273,34 +1273,37 @@ class TwInstitutionalFetcher:
                 return cached
             with self._lock:
                 neg_at = self._cache_at.get(neg_key)
-                if neg_at is not None and (time.time() - neg_at) < 45.0:
+                if neg_at is not None and (time.time() - neg_at) < 300.0:
                     logger.info("[tw-tdcc] recent whole-market failure cached -> skip retry, fail-open")
                     return {}
             if not self._breaker.is_available(breaker_key):
                 logger.info("[tw-tdcc] circuit OPEN -> skip fetch, fail-open")
                 return {}
-            raw_csv = None
+            table_out: Dict[str, dict] = {}
             last_exc: Optional[Exception] = None
             for candidate_url in (_TDCC_URL, _TDCC_FALLBACK_URL):
                 try:
                     raw_csv = self._get_text(candidate_url)
-                    if raw_csv:
+                    parsed = self._parse_tdcc_csv(raw_csv or "")
+                    if parsed:
+                        table_out = parsed
                         break
+                    logger.info("[tw-tdcc] endpoint returned empty/non-CSV payload url=%s", candidate_url)
                 except Exception as exc:
                     last_exc = exc
                     logger.info("[tw-tdcc] endpoint failed url=%s: %s", candidate_url, exc)
-            if raw_csv is None and last_exc is not None:
-                self._breaker.record_failure(breaker_key, str(last_exc))
+            if not table_out:
                 with self._lock:
                     self._cache_at[neg_key] = time.time()
-                raise last_exc
+                if last_exc is not None:
+                    self._breaker.record_failure(breaker_key, str(last_exc))
+                    raise last_exc
+                return {}
             self._breaker.record_success(breaker_key)
-            table_out = self._parse_tdcc_csv(raw_csv or "")
-            if table_out:
-                with self._lock:
-                    self._cache[key] = table_out
-                    self._cache_at[key] = time.time()
-                    self._cache_at.pop(neg_key, None)
+            with self._lock:
+                self._cache[key] = table_out
+                self._cache_at[key] = time.time()
+                self._cache_at.pop(neg_key, None)
             return table_out
 
     @classmethod

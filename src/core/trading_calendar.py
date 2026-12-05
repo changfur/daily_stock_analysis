@@ -602,11 +602,12 @@ def build_market_phase_context(
     if minutes_calendar_error:
         _add_warning_code(warnings, "calendar_error")
 
-    next_trading_date = (
-        get_next_trading_date(market, market_now.date())
-        if market in MARKET_EXCHANGE
-        else None
-    )
+    if phase == MarketPhase.PREMARKET and is_trading_day is True:
+        next_trading_date = market_now.date()
+    elif market in MARKET_EXCHANGE:
+        next_trading_date = get_next_trading_date(market, market_now.date())
+    else:
+        next_trading_date = None
 
     return MarketPhaseContext(
         market=market,

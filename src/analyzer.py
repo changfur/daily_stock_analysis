@@ -1298,11 +1298,12 @@ def _extract_positive_finite_float(value: Any) -> Optional[float]:
 
 
 _SNIPER_NUMBER = r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)"
+_SNIPER_UNSIGNED = r"(?:\d+(?:\.\d+)?|\.\d+)"
 _SNIPER_GROUPED_NUMBER = re.compile(r"(?<![\d.,，])\d{1,3}(?:[,，]\d{3})+(?!\d)")
 _SNIPER_CURRENCY_PRICE = re.compile(
-    rf"(?:(?<![-\d.])(?:US\$|HK\$|NT\$|[$¥￥₩€£])\s*({_SNIPER_NUMBER})|"
-    rf"(?<![A-Za-z\d_.+-])({_SNIPER_NUMBER})\s*"
-    r"(?:(?:USD|HKD|TWD|CNY|JPY|KRW|EUR|GBP)\b|US\$|HK\$|NT\$|"
+    rf"(?:(?<![-\d.])(?:US\$|HK\$|NT\$|[$¥￥₩€£]|(?<![A-Za-z])(?:USD|HKD|TWD|NTD|CNY|JPY|KRW|EUR|GBP)(?![A-Za-z]))\s*({_SNIPER_NUMBER})|"
+    rf"(?<![A-Za-z\d_.+-])(?:{_SNIPER_UNSIGNED}\s*[-~～至到]\s*)?({_SNIPER_UNSIGNED})\s*"
+    r"(?:(?:USD|HKD|TWD|NTD|CNY|JPY|KRW|EUR|GBP)\b|US\$|HK\$|NT\$|"
     r"美元|美金|港币|港元|港幣|新台币|新台幣|台币|台幣|人民币|人民幣|日元|日圆|日圓|韩元|韓元|欧元|歐元|英镑|英鎊|元|¥|￥|円|₩))",
     re.IGNORECASE,
 )
@@ -1369,6 +1370,8 @@ def _extract_sniper_price_only(
                     rf"({_SNIPER_PRICE_REFERENCE})\s*(?:的)?(下方|低位|上方|高位)", pre_paren, re.IGNORECASE,
                 )
                 if not relative:
+                    if pre_paren and not re.search(r"[%％]", pre_paren):
+                        return _extract_positive_finite_float(pre_paren)
                     return None
                 reference_name, direction = relative.groups()
             reference_key = re.sub(r"\s+", "", reference_name.casefold())
@@ -2425,7 +2428,14 @@ def populate_decision_action_fields(
         report_type=report_type,
         report_language=getattr(result, "report_language", "zh"),
         sentiment_score=getattr(result, "sentiment_score", None),
-        guardrail_reason=getattr(result, "guardrail_reason", None),
+        guardrail_reason=extract_decision_guardrail_reason(
+            {
+                "guardrail_reason": getattr(result, "guardrail_reason", None),
+                "downgrade_reason": getattr(result, "downgrade_reason", None),
+                "dashboard": getattr(result, "dashboard", None),
+                "metadata": getattr(result, "metadata", None),
+            }
+        ),
         align_with_score=align_with_score,
     )
     result.action = fields["action"]
@@ -4751,16 +4761,19 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 and isinstance(new_stop_val, (int, float))
                 and abs(float(old_stop_val) - float(new_stop_val)) > 1e-6
             ):
-                old_num_variants = sorted(
-                    {
-                        f"{float(old_stop_val):.2f}",
-                        f"{float(old_stop_val):g}",
-                    },
-                    key=len,
-                    reverse=True,
-                )
+                old_f = float(old_stop_val)
+                old_variant_set = {
+                    f"{old_f:.2f}",
+                    f"{old_f:.1f}",
+                    f"{old_f:g}",
+                    f"{old_f:,.2f}",
+                    f"{old_f:,.1f}",
+                }
+                if abs(old_f - round(old_f)) < 1e-6:
+                    old_variant_set.add(f"{int(round(old_f)):,d}")
+                old_num_variants = sorted(old_variant_set, key=len, reverse=True)
                 old_pat = re.compile(
-                    r"(?<![0-9.])(?:" + "|".join(re.escape(v) for v in old_num_variants) + r")(?![0-9.])"
+                    r"(?<![0-9.,])(?:" + "|".join(re.escape(v) for v in old_num_variants) + r")(?![0-9.])"
                 )
                 new_stop_fmt = f"{float(new_stop_val):.2f}"
                 stop_kw = ("止损", "止損", "stop", "防守", "防线", "防線")
@@ -7734,12 +7747,16 @@ Output the complete Decision Dashboard in JSON format."""
                 explicit_action=explicit_action,
                 align_with_score=False,
             )
-            # When the LLM explicitly outputs hold/watch alongside a directional score
-            # (e.g. score=63 + action="hold" + one_sentence explaining why not to chase)
-            # but leaves guardrail_reason empty, backfill it from the model's own
-            # narrative so downstream display layers do not silently flip "持有" to "买入".
+            # When the LLM explicitly outputs hold/watch alongside a moderate bullish score
+            # (60-79, decision_type="hold") and a conservative narrative explaining why not to
+            # chase, but leaves guardrail_reason empty, backfill it so downstream display
+            # layers do not silently flip "持有" to "买入" (never masks <40 bearish alerts
+            # or >=80 / decision_type="buy" contradictions).
+            _score_int = int(result.sentiment_score) if result.sentiment_score is not None else 50
             if (
                 isinstance(result.dashboard, dict)
+                and 60 <= _score_int <= 79
+                and str(result.decision_type or "").strip().lower() == "hold"
                 and not extract_decision_guardrail_reason(
                     {
                         "guardrail_reason": guardrail_reason,
@@ -7770,7 +7787,12 @@ Output the complete Decision Dashboard in JSON format."""
                     ),
                     "",
                 )
-                if inferred_reason:
+                _conservative_cues = (
+                    "暂不", "暫不", "不追", "切勿追", "勿追", "等待", "回踩", "观望", "觀望",
+                    "持有", "谨慎", "謹慎", "确认", "確認", "防守", "震荡", "震盪",
+                    "wait", "pullback", "chase", "hold", "watch", "cautious", "confirm", "consolidat",
+                )
+                if inferred_reason and any(cue in inferred_reason.lower() for cue in _conservative_cues):
                     score_calibration = result.dashboard.get("decision_score_calibration")
                     if not isinstance(score_calibration, dict):
                         score_calibration = {}

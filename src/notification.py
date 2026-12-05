@@ -2725,10 +2725,11 @@ class NotificationService(
                 cur_val = float(ts.get("current_price") or curr_px or 0.0)
                 uh_pnl = float(uh["unrealized_pnl_pct"]) if uh.get("unrealized_pnl_pct") is not None else None
                 uh_cost = float(uh["avg_cost"]) if uh.get("avg_cost") else None
-                has_profit_to_protect = (
-                    (uh_pnl is not None and uh_pnl > 0)
-                    or (uh_cost is not None and ts_px > uh_cost)
-                    or (uh_cost is not None and cur_val > uh_cost)
+                is_in_profit = (uh_pnl is not None and uh_pnl > 0) or (
+                    uh_pnl is None and uh_cost is not None and cur_val > uh_cost
+                )
+                has_profit_to_protect = bool(
+                    is_in_profit and (uh_cost is None or ts_px > uh_cost)
                 )
                 if cur_val > 0 and has_profit_to_protect:
                     tags.append(
@@ -2814,10 +2815,11 @@ class NotificationService(
             if (is_held and uh and uh.get("unrealized_pnl_pct") is not None)
             else None
         )
-        has_profit_to_protect = (
-            (pnl_val is not None and pnl_val > 0)
-            or (avg_cost is not None and stop_px > avg_cost)
-            or (avg_cost is not None and curr_px is not None and float(curr_px) > avg_cost)
+        is_in_profit = (pnl_val is not None and pnl_val > 0) or (
+            pnl_val is None and avg_cost is not None and curr_px is not None and float(curr_px) > avg_cost
+        )
+        has_profit_to_protect = bool(
+            is_in_profit and (avg_cost is None or stop_px > avg_cost)
         )
 
         # When MY_HOLDINGS is configured, show only for held positions that have profit to protect.
