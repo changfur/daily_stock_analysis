@@ -3228,6 +3228,83 @@ class TestP3TaiwanDeepChipAndDailyUx(unittest.TestCase):
         self.assertIn("下一交易日计划", tw_review_prompt)
         self.assertNotIn("明日交易计划", tw_review_prompt)
 
+        # 13. Underwater holding (AMZN) must NOT receive indicator-table 移动停利参考价,
+        #     and profitable holding with breached stop (AMD) enforces avg_cost < stop < spot
+        amzn_underwater_ctx = {
+            "code": "AMZN",
+            "stock_name": "Amazon",
+            "date": "2026-12-04",
+            "today": {"close": 254.52, "ma5": 259.4, "ma10": 255.0, "ma20": 259.41, "volume": 37000000},
+            "yesterday": {"close": 258.78},
+            "trend_analysis": {
+                "trend_status": "Weak Bull",
+                "ma_alignment": "MA5>MA10",
+                "trend_strength": 55,
+                "bias_ma5": -1.88,
+                "bias_ma10": -0.19,
+                "volume_status": "Normal",
+                "volume_trend": "Steady",
+                "atr_14": 9.59,
+                "atr_pct": 3.77,
+                "high_20d": 275.34,
+                "chandelier_stop": 251.36,  # < current 254.52, but underwater cost 268.97!
+            },
+            "trailing_stop": {
+                "stop_price": 251.36,
+                "high_20d": 275.34,
+                "current_price": 254.52,
+                "distance_pct": -1.24,
+                "is_triggered": False,
+            },
+            "user_holding": {
+                "configured": True,
+                "is_held": True,
+                "avg_cost": 268.97,
+                "current_price": 254.52,
+                "unrealized_pnl_pct": -5.37,
+            },
+        }
+        amzn_zh = analyzer._format_prompt(amzn_underwater_ctx, "Amazon", report_language="zh")
+        amzn_en = analyzer._format_prompt(amzn_underwater_ctx, "Amazon", report_language="en")
+        self.assertNotIn("| 移动停利参考价 |", amzn_zh)
+        self.assertIn("禁止使用「移动停利／利润保护价／锁定盈利」", amzn_zh)
+        self.assertNotIn("| Trailing Profit Stop Ref |", amzn_en)
+        self.assertIn("do NOT use 'profit-protection'", amzn_en)
+        self.assertEqual(re.findall(r"[\u4e00-\u9fff]", amzn_en), [])
+
+        amd_breached_ctx = {
+            **amzn_underwater_ctx,
+            "code": "AMD",
+            "stock_name": "AMD",
+            "today": {"close": 451.14, "ma5": 458.16, "ma10": 441.25, "ma20": 479.23, "volume": 34000000},
+            "trend_analysis": {
+                **amzn_underwater_ctx["trend_analysis"],
+                "high_20d": 594.0,
+                "chandelier_stop": 491.76,
+            },
+            "trailing_stop": {
+                "stop_price": 491.76,
+                "high_20d": 594.0,
+                "current_price": 451.14,
+                "distance_pct": 9.0,
+                "is_triggered": True,
+            },
+            "user_holding": {
+                "configured": True,
+                "is_held": True,
+                "avg_cost": 420.33,
+                "current_price": 451.14,
+                "unrealized_pnl_pct": 7.33,
+            },
+        }
+        amd_zh = analyzer._format_prompt(amd_breached_ctx, "AMD", report_language="zh")
+        amd_en = analyzer._format_prompt(amd_breached_ctx, "AMD", report_language="en")
+        self.assertIn("成本价 420.33 < 价位 < 当前价", amd_zh)
+        self.assertIn("成本保本线", amd_zh)
+        self.assertIn("已跌破 20 日高点移动停利参考线（**491.76**）", amd_zh)
+        self.assertIn("strictly between avg cost (420.33) and current price", amd_en)
+        self.assertEqual(re.findall(r"[\u4e00-\u9fff]", amd_en), [])
+
 
 if __name__ == "__main__":
     unittest.main()

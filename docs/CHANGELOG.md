@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [修复] 修复持仓停利 Prompt 边界：`src/analyzer.py` 在配置 `MY_HOLDINGS` 时对技术指标表的「移动停利参考价」行增加盈利与成本守门（仅在已持股、有浮盈且 `成本价 < 停利参考价 < 现价` 时注入，彻底消除浮亏股如 `AMZN` 被误导写出「利润保护价」）；同步在个人持仓上下文中明确约束「移动停利／利润保护价必须严格介于成本价与现价之间，成本附近应称『成本保本线』而非『锁定胜果』」，避免浮盈股如 `AMD` 将低于成本价的支撑位误称为停利保护线。
 - [改进] 统一「下一交易日」日期与文案，消除周五／连假前夕报告出现「明日／周六开盘」：`MarketPhaseContext` 复用 `trading_calendar.get_next_trading_date` 注入具体 `next_trading_date` 并在中英文市场阶段 Prompt 展示星期（如 `2026-12-07（周一）`），引导个股 `next_check_time` 与观察条件直接使用下一开市日；`MarketAnalyzer._build_review_prompt` 同步注入下一交易日并将模板统一为「下一交易日计划／下一交易日优先观察方向」，`share_image.py` 兼容识别新旧计划标题。
 - [修复] 美股实盘巡检修复：`GeminiAnalyzer._parse_response` 在模型明确给出 `持有/观望` 与方向性评分（如 `60-79` 分）却漏填 `guardrail_reason` 时，自动从模型自身一句话决策／置信理由／风险提示回填至 `decision_score_calibration.guardrail_reason`，防止展示层与异动栏把「持有」静默翻转为「买入」；`_SNIPER_CURRENCY_PRICE` 与 `_SNIPER_PRICE_LABEL` 补齐中文货币词（`美元/港元/新台币/日元/韩元/人民币`）与中文前缀（`止损位：`/`理想入场位：`等），修复含百分比风险说明的海外标的止损价在 `price_sanity` 中抽取为 `None` 的漏检隐患。
 - [修复] 台股实盘巡检修复：集保大户（TDCC）主端点切换为海外可达的官方 `opendata.tdcc.com.tw/getOD.ashx?id=1-5`（保留 `smart.tdcc.com.tw` 作备援）并收敛连接超时与 45 秒全市场失败负缓存避免批量重试卡顿；`CrossAssetFetcher._fetch_yf_series` 在 `period="5d"` 日线落后于目标交易日时自动补查 `period="2d"` 消除盘后 CDN 缓存延迟导致的跨资产 `risk_off` 误判；`localize_strategy_conflict_description` 补齐 `technical_vs_macro` 等映射与通用 `<维度A>_vs_<维度B>` 拆解兜底。

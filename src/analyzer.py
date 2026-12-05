@@ -5836,35 +5836,75 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                         else None
                     )
                 )
+                avg_cost_val = float(avg_cost) if avg_cost is not None else None
+                pnl_val = float(pnl_pct) if pnl_pct is not None else None
+                is_in_profit = pnl_val is not None and pnl_val > 0
+                is_underwater = pnl_val is not None and pnl_val <= 0
+                ts_triggered = bool(isinstance(ts_info, dict) and ts_info.get("is_triggered"))
                 has_active_profit_stop = bool(
                     ts_stop is not None
                     and ts_stop > 0
-                    and pnl_pct is not None
-                    and float(pnl_pct) > 0
+                    and is_in_profit
+                    and (avg_cost_val is None or ts_stop > avg_cost_val)
                     and (ts_curr is None or ts_stop < ts_curr)
-                    and not (isinstance(ts_info, dict) and ts_info.get("is_triggered"))
+                    and not ts_triggered
+                )
+                has_breached_profit_stop = bool(
+                    ts_stop is not None
+                    and ts_stop > 0
+                    and is_in_profit
+                    and ts_triggered
+                    and (avg_cost_val is None or ts_stop > avg_cost_val)
                 )
                 if english:
-                    ts_line = (
-                        f"\n- Trailing Stop Reference: **{ts_stop:.2f}** (20d high minus 2.5x ATR; use as profit-protection anchor in plain language if appropriate)"
-                        if has_active_profit_stop
-                        else ""
-                    )
+                    if has_active_profit_stop:
+                        ts_line = f"\n- Trailing Profit-Stop Reference: **{ts_stop:.2f}** (20d high minus 2.5x ATR; above cost {avg_cost:.2f} and below spot—use as profit-protection anchor in plain language)"
+                    elif has_breached_profit_stop:
+                        ts_line = f"\n- Trailing Profit-Stop Status: Price has already fallen below the 20d trailing profit-stop reference (**{ts_stop:.2f}**); evaluate staged profit-taking or raising a support stop strictly above cost ({avg_cost:.2f}) and below spot."
+                    else:
+                        ts_line = ""
+                    if is_in_profit:
+                        pos_rule = (
+                            f"Tailor `one_sentence`, `has_position`, and `risk_control` to this real cost basis ({avg_cost:.2f}): "
+                            f"any price labeled 'profit-protection / trailing profit stop' MUST lie strictly between avg cost ({avg_cost:.2f}) and current price; "
+                            f"if placing defense at or near avg cost ({avg_cost:.2f}), label it a 'breakeven / cost-defense line' rather than 'locking in profit'."
+                        )
+                    elif is_underwater:
+                        pos_rule = (
+                            f"Currently underwater (cost {avg_cost:.2f}, P/L {pnl_txt}): do NOT use 'profit-protection' or 'trailing profit stop' wording; "
+                            f"give concrete stop-loss / risk-control levels or staged trim/averaging conditions."
+                        )
+                    else:
+                        pos_rule = "Tailor `one_sentence`, `has_position`, and `risk_control` directly to this real cost basis."
                     prompt += f"""
 ### User Portfolio Position Context
 - Status: **Currently Held** (avg cost: {avg_cost:.2f}{shares_txt}, unrealized P/L: {pnl_txt}){ts_line}
-- Guidance: Tailor `one_sentence`, `has_position`, and `risk_control` directly to this real cost basis (e.g. concrete trailing profit-protection price if in profit, or concrete stop-loss / staged add plan if underwater).
+- Guidance: {pos_rule}
 """
                 else:
-                    ts_line = (
-                        f"\n- 移动停利参考价：**{ts_stop:.2f}**（按近20日高点回落 2.5×ATR 测算，若已有浮盈可结合成本作为利润保护参考，正文用白话写出具体价位）"
-                        if has_active_profit_stop
-                        else ""
-                    )
+                    if has_active_profit_stop:
+                        ts_line = f"\n- 移动停利参考价：**{ts_stop:.2f}**（按近20日高点回落 2.5×ATR 测算，高于成本 {avg_cost:.2f} 且低于现价，可直接作为利润保护参考，正文用白话写出具体价位）"
+                    elif has_breached_profit_stop:
+                        ts_line = f"\n- 移动停利状态：现价已跌破 20 日高点移动停利参考线（**{ts_stop:.2f}**），建议优先评估是否分批锁利减码，或以严格高于成本（{avg_cost:.2f}）且低于现价的支撑位防守。"
+                    else:
+                        ts_line = ""
+                    if is_in_profit:
+                        pos_rule = (
+                            f"请让「一句话决策」「持仓者建议」与「风控策略」直接贴合用户真实成本（{avg_cost:.2f}）："
+                            f"凡称为「移动停利／利润保护线」的价位必须严格满足「成本价 {avg_cost:.2f} < 价位 < 当前价」；"
+                            f"若选择以成本价（{avg_cost:.2f}）附近防守，请直称「成本保本线／成本防线」，不得写成「锁定胜果／利润保护」或低于成本价。"
+                        )
+                    elif is_underwater:
+                        pos_rule = (
+                            f"当前处于浮亏状态（成本 {avg_cost:.2f}，未实现损益 {pnl_txt}），禁止使用「移动停利／利润保护价／锁定盈利」等措辞；"
+                            f"请直接给出具体的止损离场价、反弹减仓位或分批摊平条件。"
+                        )
+                    else:
+                        pos_rule = "请让「一句话决策」「持仓者建议」与「风控策略」直接贴合用户真实成本价，避免泛泛而谈。"
                     prompt += f"""
 ### 个人持仓成本参考（用户真实持仓）
 - 状态：**已持股**（平均成本：{avg_cost:.2f}{shares_txt}，当前未实现损益：{pnl_txt}）{ts_line}
-- 建议要求：请让「一句话决策」「持仓者建议」与「风控策略」直接贴合用户真实成本价（若已有明显浮盈，请明确给出具体的移动停利/利润保护价位；若处于浮亏，请给出具体的止损离场价或分批摊平条件，避免泛泛而谈）。
+- 建议要求：{pos_rule}
 """
             else:
                 if english:
@@ -6498,7 +6538,21 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 default=0.0,
             )
             _ts_below_price = (_ts_ref_px <= 0.0) or (_chandelier_stop < _ts_ref_px)
-            if _chandelier_stop > 0 and _high_20d > 0 and _ts_below_price:
+            _uh_ctx = context.get("user_holding") if isinstance(context, dict) else None
+            _allow_ts_row = True
+            if isinstance(_uh_ctx, dict) and _uh_ctx.get("configured"):
+                _uh_held = bool(_uh_ctx.get("is_held"))
+                _uh_pnl = _safe_float(_uh_ctx.get("unrealized_pnl_pct"), default=0.0)
+                _uh_cost = _safe_float(_uh_ctx.get("avg_cost"), default=0.0)
+                # When MY_HOLDINGS is configured, only show trailing profit-stop in the
+                # indicator table for profitable holdings where the stop actually locks
+                # profit above cost (avoids misleading underwater stocks like AMZN).
+                _allow_ts_row = (
+                    _uh_held
+                    and _uh_pnl > 0.0
+                    and (_uh_cost <= 0.0 or _chandelier_stop > _uh_cost)
+                )
+            if _chandelier_stop > 0 and _high_20d > 0 and _ts_below_price and _allow_ts_row:
                 _ts_dist = _ts_ctx.get("distance_pct") if isinstance(_ts_ctx, dict) else None
                 _ts_dist_en = f" ({float(_ts_dist):+.1f}% vs price)" if _ts_dist is not None else ""
                 _ts_dist_zh = f"（距现价 {float(_ts_dist):+.1f}%）" if _ts_dist is not None else ""
