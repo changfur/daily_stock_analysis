@@ -981,6 +981,37 @@ class NotificationService(
 
         return success
 
+    def _format_report_now(self, fmt: str = "%Y-%m-%d %H:%M:%S") -> str:
+        """Format current timestamp in configured/local display timezone.
+
+        Uses ``NOTIFICATION_TIMEZONE`` or ``TZ`` when configured. On UTC cloud
+        runners (e.g. GitHub Actions where host offset is 0 and neither env var
+        is set), defaults to ``Asia/Taipei`` to stay consistent with the
+        historical signal comparison table.
+        """
+        import os
+        from datetime import timedelta
+        from zoneinfo import ZoneInfo
+
+        cfg = getattr(self, "_config", None)
+        tz_name = (
+            str(getattr(cfg, "notification_timezone", "") or "").strip()
+            or (os.getenv("NOTIFICATION_TIMEZONE") or "").strip()
+            or (os.getenv("TZ") or "").strip()
+        )
+        if tz_name:
+            try:
+                return datetime.now(ZoneInfo(tz_name)).strftime(fmt)
+            except Exception:
+                pass
+        local_now = datetime.now().astimezone()
+        if local_now.utcoffset() == timedelta(0):
+            try:
+                return local_now.astimezone(ZoneInfo("Asia/Taipei")).strftime(fmt)
+            except Exception:
+                pass
+        return local_now.strftime(fmt)
+
     def generate_daily_report(
         self,
         results: List[AnalysisResult],
@@ -997,7 +1028,7 @@ class NotificationService(
             Markdown 格式的日报内容
         """
         if report_date is None:
-            report_date = datetime.now().strftime('%Y-%m-%d')
+            report_date = self._format_report_now('%Y-%m-%d')
         report_language = self._get_report_language(results)
         labels = get_report_labels(report_language)
 
@@ -1006,7 +1037,7 @@ class NotificationService(
             f"# 📅 {report_date} {labels['report_title']}",
             "",
             f"> {labels['analyzed_prefix']} **{len(results)}** {labels['stock_unit']} | "
-            f"{labels['generated_at_label']}：{datetime.now().strftime('%H:%M:%S')}",
+            f"{labels['generated_at_label']}：{self._format_report_now('%H:%M:%S')}",
         ]
         self._append_market_status_line(report_lines, results, report_language)
         report_lines.extend(["---", ""])
@@ -1186,7 +1217,7 @@ class NotificationService(
         # 底部信息（去除免责声明）
         report_lines.extend([
             "",
-            f"*{labels['generated_at_label']}：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}*",
+            f"*{labels['generated_at_label']}：{self._format_report_now('%Y-%m-%d %H:%M:%S')}*",
         ])
 
         return "\n".join(report_lines)
@@ -1852,7 +1883,7 @@ class NotificationService(
         # 底部（去除免责声明）
         report_lines.extend([
             "",
-            f"*{labels['generated_at_label']}：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}*",
+            f"*{labels['generated_at_label']}：{self._format_report_now('%Y-%m-%d %H:%M:%S')}*",
         ])
         models = self._collect_models_used(results)
         if models:
@@ -2049,7 +2080,7 @@ class NotificationService(
                 lines.append("")
 
         # 底部
-        lines.append(f"*{labels['report_time_label']}: {datetime.now().strftime('%H:%M')}*")
+        lines.append(f"*{labels['report_time_label']}: {self._format_report_now('%H:%M')}*")
         models = self._collect_models_used(results)
         if models:
             lines.append(f"*{labels['analysis_model_label']}: {', '.join(models)}*")
@@ -2192,7 +2223,7 @@ class NotificationService(
             if self._append_data_sources_line(lines, r, labels):
                 lines.append("")
         lines.append("")
-        lines.append(f"*{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}*")
+        lines.append(f"*{self._format_report_now('%Y-%m-%d %H:%M:%S')}*")
         models = self._collect_models_used(results)
         if models:
             lines.append(f"*{labels['analysis_model_label']}: {', '.join(models)}*")

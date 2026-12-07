@@ -3439,10 +3439,66 @@ class TestP3TaiwanDeepChipAndDailyUx(unittest.TestCase):
         self.assertIn("MA20\\_支撑", tg_link)
         self.assertIn("tail\\_", tg_link)
 
+        # 20. Lagged TW margin/SBL chip summary tags (T-1), localized analyst consensus rating,
+        #     and timezone-aware report footer timestamp
+        from src.analyzer import build_offshore_chip_summary
+        lag_ctx = {
+            "date": "2026-12-07",
+            "tw_margin_trading": {
+                "date_iso": "2026-12-04",
+                "margin_balance": 26601,
+                "margin_change": 186,
+                "short_balance": 0,
+                "short_change": -19,
+                "margin_short_ratio_pct": 0.0,
+            },
+            "tw_sbl_short": {
+                "date_iso": "2026-12-04",
+                "sbl_balance_lots": 17717,
+                "sbl_net_change_lots": 51,
+            },
+        }
+        zh_lag = build_offshore_chip_summary(lag_ctx, "zh") or ""
+        en_lag = build_offshore_chip_summary(lag_ctx, "en") or ""
+        self.assertIn("融资 26,601张(+186) / 融券 0张(-19) / 券资比 0.00%（T-1）", zh_lag)
+        self.assertIn("借券卖出余额 17,717张(+51)（T-1）", zh_lag)
+        self.assertIn("Margin 26,601 lots (+186) / Short 0 lots (-19) / Short-Margin 0.00% (T-1)", en_lag)
+        self.assertIn("SBL Short 17,717 lots (+51) (T-1)", en_lag)
+
+        same_day_ctx = {
+            "date": "2026-12-07",
+            "tw_margin_trading": {**lag_ctx["tw_margin_trading"], "date_iso": "2026-12-07"},
+            "tw_sbl_short": {**lag_ctx["tw_sbl_short"], "date_iso": "2026-12-07"},
+        }
+        zh_same = build_offshore_chip_summary(same_day_ctx, "zh") or ""
+        self.assertNotIn("T-1", zh_same)
+
+        rec_ctx = {
+            "code": "2330.TW",
+            "date": "2026-12-07",
+            "today": {"close": 2140.0},
+            "fundamental_context": {
+                "earnings": {
+                    "status": "partial",
+                    "data": {
+                        "analyst_consensus": {
+                            "recommendation_key": "strong_buy",
+                            "analyst_count": 30,
+                        }
+                    },
+                }
+            },
+        }
+        zh_rec_prompt = analyzer._format_prompt(rec_ctx, "台積電", report_language="zh")
+        en_rec_prompt = analyzer._format_prompt(rec_ctx, "TSMC", report_language="en")
+        self.assertIn("强力买入（30 位分析师）", zh_rec_prompt)
+        self.assertNotIn("strong_buy", zh_rec_prompt)
+        self.assertIn("strong buy (30 analysts)", en_rec_prompt)
+
+        svc_tz = NotificationService.__new__(NotificationService)
+        svc_tz._config = SimpleNamespace(notification_timezone="Asia/Taipei")
+        self.assertRegex(svc_tz._format_report_now("%Y-%m-%d %H:%M:%S"), r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
+
 
 if __name__ == "__main__":
     unittest.main()
-
-
-
-

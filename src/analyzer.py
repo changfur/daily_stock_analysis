@@ -1067,6 +1067,16 @@ def build_offshore_chip_summary(
         if f_trend:
             parts.append(f"Foreign {f_trend}" if english else f"外资{f_trend}")
 
+    trade_date_norm = str(context.get("date") or "").strip()[:10]
+
+    def _is_lagged_date(raw_dt: Any) -> bool:
+        dt_norm = str(raw_dt or "").strip()
+        if len(dt_norm) == 8 and dt_norm.isdigit():
+            dt_norm = f"{dt_norm[:4]}-{dt_norm[4:6]}-{dt_norm[6:8]}"
+        else:
+            dt_norm = dt_norm[:10]
+        return bool(len(dt_norm) == 10 and len(trade_date_norm) == 10 and dt_norm < trade_date_norm)
+
     tw_margin = context.get("tw_margin_trading")
     if (
         isinstance(tw_margin, dict)
@@ -1078,15 +1088,18 @@ def build_offshore_chip_summary(
         s_bal = int(tw_margin["short_balance"])
         s_chg = int(tw_margin.get("short_change") or 0)
         ratio = tw_margin.get("margin_short_ratio_pct")
+        margin_lagged = _is_lagged_date(tw_margin.get("date_iso") or tw_margin.get("date"))
         if english:
             ratio_txt = f" / Short-Margin {ratio:.2f}%" if ratio is not None else ""
+            lag_txt = " (T-1)" if margin_lagged else ""
             parts.append(
-                f"Margin {m_bal:,d} lots ({m_chg:+,d}) / Short {s_bal:,d} lots ({s_chg:+,d}){ratio_txt}"
+                f"Margin {m_bal:,d} lots ({m_chg:+,d}) / Short {s_bal:,d} lots ({s_chg:+,d}){ratio_txt}{lag_txt}"
             )
         else:
             ratio_txt = f" / 券资比 {ratio:.2f}%" if ratio is not None else ""
+            lag_txt = "（T-1）" if margin_lagged else ""
             parts.append(
-                f"融资 {m_bal:,d}张({m_chg:+,d}) / 融券 {s_bal:,d}张({s_chg:+,d}){ratio_txt}"
+                f"融资 {m_bal:,d}张({m_chg:+,d}) / 融券 {s_bal:,d}张({s_chg:+,d}){ratio_txt}{lag_txt}"
             )
 
     tw_tdcc = context.get("tw_tdcc_distribution")
@@ -1118,10 +1131,13 @@ def build_offshore_chip_summary(
     if isinstance(tw_sbl, dict) and tw_sbl.get("sbl_balance_lots") is not None:
         sbl_bal = int(tw_sbl["sbl_balance_lots"])
         sbl_chg = int(tw_sbl.get("sbl_net_change_lots") or 0)
+        sbl_lagged = _is_lagged_date(tw_sbl.get("date_iso") or tw_sbl.get("date"))
         if english:
-            parts.append(f"SBL Short {sbl_bal:,d} lots ({sbl_chg:+,d})")
+            lag_txt = " (T-1)" if sbl_lagged else ""
+            parts.append(f"SBL Short {sbl_bal:,d} lots ({sbl_chg:+,d}){lag_txt}")
         else:
-            parts.append(f"借券卖出余额 {sbl_bal:,d}张({sbl_chg:+,d})")
+            lag_txt = "（T-1）" if sbl_lagged else ""
+            parts.append(f"借券卖出余额 {sbl_bal:,d}张({sbl_chg:+,d}){lag_txt}")
 
     if not parts:
         rt = context.get("realtime")
@@ -5685,9 +5701,24 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 if rec_k:
                     cnt_txt = f" ({int(cnt)} analysts)" if (cnt and english) else (f"（{int(cnt)} 位分析师）" if cnt else "")
                     if english:
-                        ev_rows.append(f"| Consensus Rating | {rec_k}{cnt_txt} | Street rating distribution |")
+                        rec_display = str(rec_k).strip().replace("_", " ")
+                        ev_rows.append(f"| Consensus Rating | {rec_display}{cnt_txt} | Street rating distribution |")
                     else:
-                        ev_rows.append(f"| 分析师共识评级 | {rec_k}{cnt_txt} | 华尔街/外资机构评级参考 |")
+                        rec_zh_map = {
+                            "strong_buy": "强力买入",
+                            "buy": "买入",
+                            "outperform": "优于大盘",
+                            "overweight": "增持",
+                            "hold": "持有",
+                            "neutral": "中性",
+                            "underperform": "劣于大盘",
+                            "underweight": "减持",
+                            "sell": "卖出",
+                            "strong_sell": "强力卖出",
+                        }
+                        rec_norm = str(rec_k).strip().lower()
+                        rec_display = rec_zh_map.get(rec_norm, str(rec_k).strip().replace("_", " "))
+                        ev_rows.append(f"| 分析师共识评级 | {rec_display}{cnt_txt} | 华尔街/外资机构评级参考 |")
 
             if ev_rows:
                 rows_block = "\n".join(ev_rows)
