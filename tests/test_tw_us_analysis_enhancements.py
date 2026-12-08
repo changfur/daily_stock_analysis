@@ -3499,6 +3499,103 @@ class TestP3TaiwanDeepChipAndDailyUx(unittest.TestCase):
         svc_tz._config = SimpleNamespace(notification_timezone="Asia/Taipei")
         self.assertRegex(svc_tz._format_report_now("%Y-%m-%d %H:%M:%S"), r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
 
+        # 21. Sniper MA-anchor mismatch detection, exemptions, and auto-repair
+        from src.analyzer import validate_sniper_price_sanity
+        nvda_ctx = {
+            "code": "NVDA",
+            "today": {"close": 130.87, "ma5": 145.68, "ma10": 149.99, "ma20": 154.09},
+        }
+        nvda_bad = AnalysisResult(
+            code="NVDA", name="NVIDIA Corporation", sentiment_score=32, trend_prediction="看空",
+            operation_advice="观望", decision_type="hold", current_price=130.87, report_language="zh",
+            dashboard={
+                "battle_plan": {
+                    "sniper_points": {
+                        "ideal_buy": "120.00 美元（等待接近52周低点支撑）",
+                        "secondary_buy": "130.00 美元（右侧放量突破MA5并确认企稳后考虑）",
+                        "stop_loss": "115.00 美元（跌破核心支撑）",
+                        "take_profit": "145.68 美元（看至上方MA5短期压力位附近）",
+                    }
+                }
+            },
+        )
+        nvda_warnings = validate_sniper_price_sanity(nvda_bad, nvda_ctx, emit_log=False)
+        nvda_ps = nvda_bad.dashboard["data_perspective"]["price_sanity"]
+        self.assertFalse(nvda_ps["inverted"])
+        self.assertTrue(nvda_ps["ma_mismatch"])
+        self.assertIn("secondary_buy_ma_anchor_mismatch_ma5", nvda_warnings)
+        # Should not prepend inverted warning into risk_alerts when only ma_mismatch triggered
+        self.assertFalse(nvda_bad.dashboard.get("intelligence", {}).get("risk_alerts"))
+
+        # Repair should reject a candidate that still mismatches MA5 and accept a fixed one
+        with patch.object(
+            analyzer,
+            "generate_text",
+            return_value=(
+                '{"ideal_buy":"120.00 美元（等待强支撑企稳）",'
+                '"secondary_buy":"130.00 美元（突破MA5确认）",'
+                '"stop_loss":"115.00 美元（跌破支撑）",'
+                '"take_profit":"145.68 美元（看至MA5压力位）"}'
+            ),
+        ):
+            self.assertFalse(analyzer.repair_inverted_sniper_points(nvda_bad, nvda_ctx, nvda_warnings))
+
+        with patch.object(
+            analyzer,
+            "generate_text",
+            return_value=(
+                '{"ideal_buy":"120.00 美元（等待强支撑企稳）",'
+                '"secondary_buy":"146.00 美元（右侧放量突破MA5 145.68 美元并确认企稳后考虑）",'
+                '"stop_loss":"115.00 美元（跌破支撑）",'
+                '"take_profit":"154.00 美元（看至MA20压力位附近）"}'
+            ),
+        ):
+            self.assertTrue(analyzer.repair_inverted_sniper_points(nvda_bad, nvda_ctx, nvda_warnings))
+        repaired_ps = nvda_bad.dashboard["data_perspective"]["price_sanity"]
+        self.assertFalse(repaired_ps["ma_mismatch"])
+        self.assertIn("146.00", nvda_bad.dashboard["battle_plan"]["sniper_points"]["secondary_buy"])
+
+        # Exemptions: weekly MA, non-anchoring '位于MA20下方', chained MA10/MA20, and within-6% buffer
+        exempt_ctx = {
+            "code": "GOOG",
+            "today": {"close": 283.98, "ma5": 287.71, "ma10": 282.99, "ma20": 250.00},
+        }
+        exempt_res = AnalysisResult(
+            code="GOOG", name="Alphabet", sentiment_score=52, trend_prediction="震荡",
+            operation_advice="持有", decision_type="hold", current_price=283.98, report_language="zh",
+            dashboard={
+                "battle_plan": {
+                    "sniper_points": {
+                        "ideal_buy": "230.00 美元（位于MA20下方前低支撑企稳）",
+                        "secondary_buy": "255.00 美元（站稳MA10/MA20均线区确认）",
+                        "stop_loss": "220.00 美元（跌破前低）",
+                        "take_profit": "295.89 美元（周线MA10压力位附近）",
+                    }
+                }
+            },
+        )
+        validate_sniper_price_sanity(exempt_res, exempt_ctx, emit_log=False)
+        self.assertFalse(exempt_res.dashboard["data_perspective"]["price_sanity"]["ma_mismatch"])
+
+        # English MA-anchor mismatch detection
+        en_bad = AnalysisResult(
+            code="NVDA", name="NVIDIA", sentiment_score=32, trend_prediction="Bearish",
+            operation_advice="Watch", decision_type="hold", current_price=130.87, report_language="en",
+            dashboard={
+                "battle_plan": {
+                    "sniper_points": {
+                        "ideal_buy": "$120.00 (support)",
+                        "secondary_buy": "$130.00 (breakout above MA5)",
+                        "stop_loss": "$115.00",
+                        "take_profit": "$145.68",
+                    }
+                }
+            },
+        )
+        en_w = validate_sniper_price_sanity(en_bad, nvda_ctx, emit_log=False)
+        self.assertTrue(en_bad.dashboard["data_perspective"]["price_sanity"]["ma_mismatch"])
+        self.assertIn("secondary_buy_ma_anchor_mismatch_ma5", en_w)
+
 
 if __name__ == "__main__":
     unittest.main()

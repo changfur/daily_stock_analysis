@@ -1329,6 +1329,79 @@ _SNIPER_PRICE_LABEL = re.compile(
     r"止[损損][位价價]|(?:理想|次[优優])(?:[买買]入?[点點]|入[场場]位)|目[标標]位|止盈[位价價])\s*[:：]\s*",
     re.IGNORECASE,
 )
+_SNIPER_MA_ANCHOR_ZH = re.compile(
+    r"(?:突破|站稳|站穩|收复|收復|回踩|靠近|贴近|貼近|触及|觸及|看至|上看|测试|測試|跌破|失守|依托|依託|守住)"
+    r"(?:[^\n，。；;,()（）]{0,6}?)"
+    r"(?<![A-Za-z0-9])(?P<ma_tok>MA\s*(?P<ma_num>5|10|20|60))(?![0-9A-Za-z])",
+    re.IGNORECASE,
+)
+_SNIPER_MA_ANCHOR_EN = re.compile(
+    r"\b(?:break(?:out|ing)?\s+(?:above|below)|reclaim(?:ing)?|pull\s*back\s+to|pullback\s+to|retest(?:ing)?|near|at|hold(?:ing)?)\s+"
+    r"(?<![A-Za-z0-9])(?P<ma_tok>MA\s*(?P<ma_num>5|10|20|60))(?![0-9A-Za-z])",
+    re.IGNORECASE,
+)
+_SNIPER_MA_CHAIN = re.compile(
+    r"^(?:\s*(?:/|、|及|与|與|或|&|and|or)\s*MA\s*(?P<ma_num>5|10|20|60)(?![0-9A-Za-z]))",
+    re.IGNORECASE,
+)
+_SNIPER_WEEKLY_MONTHLY_PREFIX = re.compile(
+    r"(?:周线|週線|月线|月線|weekly|monthly)\s*$",
+    re.IGNORECASE,
+)
+_SNIPER_MA_MISMATCH_THRESHOLD = 0.06
+
+
+def _find_sniper_ma_anchor_mismatches(
+    raw_points: Dict[str, Any],
+    parsed_prices: Dict[str, Optional[float]],
+    price_references: Dict[str, Optional[float]],
+) -> List[str]:
+    """Detect sniper fields whose numeric price contradicts an explicitly anchored daily MA.
+
+    Ignores weekly/monthly MAs (e.g. '周线MA10') and non-anchoring relative phrases
+    (e.g. '位于MA20下方'). When a field chains multiple daily MAs (e.g. 'MA10/MA20'),
+    passes as long as the price matches at least one of them within tolerance.
+    """
+    mismatches: List[str] = []
+    for field_name in ("ideal_buy", "secondary_buy", "stop_loss", "take_profit"):
+        raw_val = raw_points.get(field_name)
+        price_val = parsed_prices.get(field_name)
+        if not isinstance(raw_val, str) or not raw_val.strip() or price_val is None:
+            continue
+        anchors: List[str] = []
+        for pat in (_SNIPER_MA_ANCHOR_ZH, _SNIPER_MA_ANCHOR_EN):
+            for match in pat.finditer(raw_val):
+                ma_start = match.start("ma_tok")
+                prefix = raw_val[max(0, ma_start - 12):ma_start]
+                if _SNIPER_WEEKLY_MONTHLY_PREFIX.search(prefix):
+                    continue
+                anchors.append(f"ma{match.group('ma_num')}")
+                # Also collect chained MAs like "MA10/MA20" or "MA5或MA10"
+                cursor = match.end("ma_tok")
+                while True:
+                    chain = _SNIPER_MA_CHAIN.match(raw_val[cursor:])
+                    if not chain:
+                        break
+                    anchors.append(f"ma{chain.group('ma_num')}")
+                    cursor += chain.end()
+        if not anchors:
+            continue
+        dedup_anchors = list(dict.fromkeys(anchors))
+        known = [
+            (ma_key, float(price_references[ma_key]))
+            for ma_key in dedup_anchors
+            if isinstance(price_references.get(ma_key), (int, float))
+            and float(price_references[ma_key]) > 0
+        ]
+        if not known:
+            continue
+        closest_key, closest_diff = min(
+            ((ma_key, abs(price_val - ma_val) / ma_val) for ma_key, ma_val in known),
+            key=lambda item: item[1],
+        )
+        if closest_diff > _SNIPER_MA_MISMATCH_THRESHOLD:
+            mismatches.append(f"{field_name}_ma_anchor_mismatch_{closest_key}")
+    return mismatches
 
 
 def _extract_raw_sniper_points(result: "AnalysisResult") -> Dict[str, Any]:
@@ -1509,7 +1582,17 @@ def validate_sniper_price_sanity(
                 warnings.append(f"stop_loss_above_{entry_name}")
                 inverted = True
 
-    if inverted and dash is None:
+    parsed_prices = {
+        "ideal_buy": ideal_buy,
+        "secondary_buy": secondary_buy,
+        "stop_loss": stop_loss,
+        "take_profit": take_profit,
+    }
+    ma_mismatches = _find_sniper_ma_anchor_mismatches(raw_points, parsed_prices, price_references)
+    ma_mismatch = bool(ma_mismatches)
+    warnings.extend(ma_mismatches)
+
+    if (inverted or ma_mismatch) and dash is None:
         result.dashboard = {}
         dash = result.dashboard
 
@@ -1523,6 +1606,7 @@ def validate_sniper_price_sanity(
                 "status": "warn" if warnings else "ok",
                 "warnings": list(warnings),
                 "inverted": inverted,
+                "ma_mismatch": ma_mismatch,
                 "current_price": current_price,
                 "ideal_buy": ideal_buy,
                 "secondary_buy": secondary_buy,
@@ -4573,9 +4657,9 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         context: Optional[Dict[str, Any]] = None,
         initial_warnings: Optional[List[str]] = None,
     ) -> bool:
-        """Attempt one lightweight LLM self-correction when sniper points are inverted.
+        """Attempt one lightweight LLM self-correction when sniper points are inverted or MA-mismatched.
 
-        Only runs when ``validate_sniper_price_sanity`` flagged ``inverted=True``.
+        Runs when ``validate_sniper_price_sanity`` flagged ``inverted=True`` or ``ma_mismatch=True``.
         Sends a compact prompt containing only the conflicting sniper levels and key
         price references, verifies the repaired levels on a copy before committing,
         and strictly fails open (keeping the original result and warning) on any error.
@@ -4584,7 +4668,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             return False
         dp = result.dashboard.get("data_perspective")
         ps = dp.get("price_sanity") if isinstance(dp, dict) else None
-        if not isinstance(ps, dict) or not ps.get("inverted"):
+        if not isinstance(ps, dict) or not (ps.get("inverted") or ps.get("ma_mismatch")):
             return False
 
         raw_points = _extract_raw_sniper_points(result)
@@ -4592,8 +4676,10 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             return False
 
         ctx = context if isinstance(context, dict) else {}
+        trend_ctx = ctx.get("trend_result") if isinstance(ctx.get("trend_result"), dict) else {}
         trend_analysis = ctx.get("trend_analysis") if isinstance(ctx.get("trend_analysis"), dict) else {}
         today = ctx.get("today") if isinstance(ctx.get("today"), dict) else {}
+        pp = dp.get("price_position") if isinstance(dp, dict) and isinstance(dp.get("price_position"), dict) else {}
         fundamental_ctx = ctx.get("fundamental_context") if isinstance(ctx.get("fundamental_context"), dict) else {}
         earnings_data = (
             (fundamental_ctx.get("earnings") or {}).get("data", {})
@@ -4621,10 +4707,13 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         ref_parts: List[str] = []
         if ps.get("current_price") is not None:
             ref_parts.append(f"Spot={ps['current_price']}")
+        for label, key in (("MA5", "ma5"), ("MA10", "ma10"), ("MA20", "ma20"), ("MA60", "ma60")):
+            for src_map in (today, trend_ctx, trend_analysis, ctx, pp):
+                fv = _extract_positive_finite_float(src_map.get(key))
+                if fv is not None:
+                    ref_parts.append(f"{label}={fv:.2f}")
+                    break
         for label, val in (
-            ("MA5", today.get("ma5")),
-            ("MA10", today.get("ma10")),
-            ("MA20", today.get("ma20")),
             ("MA200", lt_pos.get("ma200")),
             ("52wLow", lt_pos.get("week52_low")),
             ("52wHigh", lt_pos.get("week52_high")),
@@ -4652,9 +4741,13 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 f"Detected sanity issue(s): {warnings_str}.\n"
                 f"Current risk_control: {curr_risk_ctrl or 'N/A'}\n"
                 f"Current has_position: {curr_has_pos or 'N/A'}\n\n"
-                "Fix ONLY the sniper price ordering so that stop_loss is strictly BELOW every numeric buy point "
-                "(stop_loss < min(ideal_buy, secondary_buy)) and take_profit is strictly ABOVE buy points. "
-                "If only one entry zone is appropriate, set secondary_buy to \"N/A\". "
+                "Fix ONLY the sniper price ordering and MA-anchor mismatches so that:\n"
+                "1. stop_loss is strictly BELOW every numeric buy point (stop_loss < min(ideal_buy, secondary_buy)) "
+                "and take_profit is strictly ABOVE buy points.\n"
+                "2. Whenever a level's rationale anchors to a daily moving average (e.g. breakout above / reclaim / "
+                "pullback to MA5/MA10/MA20/MA60), its numeric price MUST match that MA reference value above (within 5%), "
+                "or rewrite the rationale/price so they agree.\n"
+                "3. If only one entry zone is appropriate, set secondary_buy to \"N/A\". "
                 "Keep concise labels and explanations in the same style and currency. "
                 "Update risk_control and has_position only if they referenced an old conflicting stop-loss price.\n"
                 "Return ONLY a valid JSON object with keys: "
@@ -4664,7 +4757,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             repair_prompt = (
                 f"请复核并修正你刚才为 {name}（{code}，当前操作建议：{action_label}）生成的狙击点位。\n"
                 f"参考价位：{', '.join(ref_parts) or '无'}（币别须统一使用：{currency_hint}）。\n"
-                f"当前点位（存在逻辑倒挂）：\n"
+                f"当前点位（存在逻辑倒挂或均线锚点不符）：\n"
                 f"- ideal_buy（理想买入点）：{raw_points.get('ideal_buy', 'N/A')}\n"
                 f"- secondary_buy（次优买入点）：{raw_points.get('secondary_buy', 'N/A')}\n"
                 f"- stop_loss（止损位）：{raw_points.get('stop_loss', 'N/A')}\n"
@@ -4674,9 +4767,10 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 f"当前 has_position：{curr_has_pos or '无'}\n\n"
                 "修正要求：\n"
                 "1. 严格满足 止损位 < 所有数值买入点（ideal_buy 与 secondary_buy），且目标位 > 买入点；\n"
-                "2. 参考 ATR14 波动缓冲与下方支撑合理拉开止损距离；若只需单一买点可将 secondary_buy 设为 \"N/A\"；\n"
-                "3. 仅修正点位及与旧止损价冲突的 risk_control / has_position 措辞，保持原有简洁格式与币别；\n"
-                "4. 仅输出一个合法 JSON 对象，包含键：\"ideal_buy\"、\"secondary_buy\"、\"stop_loss\"、\"take_profit\"、\"risk_control\"、\"has_position\"，不要附加额外解释。"
+                "2. 点位说明若锚定具体日线均线（如突破/站稳/回踩/跌破 MA5/MA10/MA20/MA60），所填数值必须与上方对应均线参考价基本一致（偏差 ≤ 5%），否则请同步修正数值或改写说明；\n"
+                "3. 参考 ATR14 波动缓冲与下方支撑合理拉开止损距离；若只需单一买点可将 secondary_buy 设为 \"N/A\"；\n"
+                "4. 仅修正点位及与旧止损价冲突的 risk_control / has_position 措辞，保持原有简洁格式与币别；\n"
+                "5. 仅输出一个合法 JSON 对象，包含键：\"ideal_buy\"、\"secondary_buy\"、\"stop_loss\"、\"take_profit\"、\"risk_control\"、\"has_position\"，不要附加额外解释。"
             )
 
         try:
@@ -4742,7 +4836,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             if isinstance(candidate.dashboard.get("data_perspective"), dict)
             else {}
         )
-        if cand_ps.get("inverted") or cand_ps.get("stop_loss") is None:
+        if cand_ps.get("inverted") or cand_ps.get("ma_mismatch") or cand_ps.get("stop_loss") is None:
             logger.info(
                 "[price_sanity] %s(%s) auto-repair candidate still invalid (%s); keeping original warning",
                 name,

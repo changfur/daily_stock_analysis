@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [改进] 狙击点位均线锚点一致性校验与自动修复：`validate_sniper_price_sanity` 新增日线均线锚点比对（识别 `突破/站稳/回踩/跌破 MA5/10/20/60` 与英文同类锚定措辞，自动豁免 `周线/月线 MA`、`位于均线下方` 等非锚定表述及 `MA10/MA20` 复合区），当所填价格与锚定均线实值偏差超 6% 时标记 `ma_mismatch` 并触发既有 `repair_inverted_sniper_points` 轻量自修，消除如 `130 美元（突破 MA5）` 而实际 `MA5=145.68` 的点位说明矛盾。
 - [改进] 台股实盘巡检打磨：`build_offshore_chip_summary` 在台股融资融券与借券卖出余额资料日期早于当日交易日时自动追加 `（T-1）` / `(T-1)` 标注，避免午后运行误将前一日筹码解读为当日变动；`GeminiAnalyzer._format_prompt` 中文化分析师共识评级（如 `strong_buy` → `强力买入`，英文版去除下划线）消除报告中英混写；`NotificationService._format_report_now` 优先遵循 `NOTIFICATION_TIMEZONE`/`TZ` 并在 UTC 云端 Runner 自动对齐 `Asia/Taipei` 显示报告生成时间。
 - [修复] 收敛 `f937bba..cd02272` 增量复检发现的 8 项边界问题：统一 `notification.py` 与 `analyzer.py` 的 `MY_HOLDINGS` 移动停利口径为「浮盈且 `停利价 > 成本`」避免转亏股洗版或微盈股误标低于成本的停利线；收窄 `guardrail_reason` 自动回填至 `60-79` 分且 `decision_type="hold"` 伴随保守措辞（并在 `populate_decision_action_fields` 对齐读取路径），防止误伤 `<40` 分破位警讯或高分矛盾输出；`CrossAssetFetcher._fetch_yf_series` 包裹 `5d` 异常并对美股未收盘标的按美东预期收盘日跳过无效 `2d` 补查；TDCC 在端点循环内校验 CSV 解析防 HTTP 200 HTML 维护页并将负缓存延至 300 秒；`build_market_phase_context` 盘前保留当日作为 `next_trading_date`；狙击价正则支持连字号区间、前置币别（如 `TWD1,020`）与仅括号含 `%` 的裸价，止损清单同步补齐千分位与一位小数；Telegram 转义同步保护链接标题内 `_` 与非保护区裸 `_`。
 - [修复] 修复持仓停利 Prompt 边界：`src/analyzer.py` 在配置 `MY_HOLDINGS` 时对技术指标表的「移动停利参考价」行增加盈利与成本守门（仅在已持股、有浮盈且 `成本价 < 停利参考价 < 现价` 时注入，彻底消除浮亏股如 `AMZN` 被误导写出「利润保护价」）；同步在个人持仓上下文中明确约束「移动停利／利润保护价必须严格介于成本价与现价之间，成本附近应称『成本保本线』而非『锁定胜果』」，避免浮盈股如 `AMD` 将低于成本价的支撑位误称为停利保护线。

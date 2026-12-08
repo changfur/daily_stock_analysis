@@ -3026,7 +3026,7 @@ class StockAnalysisPipeline:
             if isinstance(dash, dict) and isinstance(dash.get("data_perspective"), dict)
             else {}
         )
-        if ps.get("inverted"):
+        if ps.get("inverted") or ps.get("ma_mismatch"):
             cancelled = bool(is_cancelled()) if callable(is_cancelled) else False
             analyzer = getattr(self, "analyzer", None)
             repair_fn = getattr(analyzer, "repair_inverted_sniper_points", None)
