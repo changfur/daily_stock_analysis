@@ -35,7 +35,7 @@ from tenacity import (
     before_sleep_log,
 )
 
-from .base import BaseFetcher, DataFetchError, STANDARD_COLUMNS, _is_hk_market, is_bse_code
+from .base import BaseFetcher, DataFetchError, RateLimitError, STANDARD_COLUMNS, _is_hk_market, is_bse_code
 from .realtime_types import UnifiedRealtimeQuote, RealtimeSource
 from .us_index_mapping import get_us_index_yf_symbol, get_us_stock_yf_symbol, is_us_stock_code
 from .yfinance_fundamental_adapter import _safe_float
@@ -268,11 +268,28 @@ class YfinanceFetcher(BaseFetcher):
             logger.warning(f"Cannot determine market for stock {code}, defaulting to SZ")
             return f"{code}.SZ"
 
+    @staticmethod
+    def _is_rate_limit_error(exc: BaseException) -> bool:
+        """Detect Yahoo Finance 429 / YFRateLimitError without importing private yfinance classes."""
+        if isinstance(exc, RateLimitError):
+            return True
+        name = type(exc).__name__.lower()
+        if "ratelimit" in name or "too_many_requests" in name:
+            return True
+        msg = str(exc).lower()
+        return (
+            "too many requests" in msg
+            or "rate limited" in msg
+            or "rate limit" in msg
+            or "429" in msg
+        )
+
     @retry(
         stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=1, min=2, max=30),
-        retry=retry_if_exception_type((ConnectionError, TimeoutError)),
+        wait=wait_exponential(multiplier=2, min=3, max=15),
+        retry=retry_if_exception_type((ConnectionError, TimeoutError, RateLimitError)),
         before_sleep=before_sleep_log(logger, logging.WARNING),
+        reraise=True,
     )
     def _fetch_raw_data(self, stock_code: str, start_date: str, end_date: str) -> pd.DataFrame:
         """
@@ -326,6 +343,10 @@ class YfinanceFetcher(BaseFetcher):
             return df
 
         except Exception as e:
+            if isinstance(e, (ConnectionError, TimeoutError, RateLimitError)):
+                raise
+            if self._is_rate_limit_error(e):
+                raise RateLimitError(f"Yahoo Finance rate limited for {stock_code}: {e}") from e
             if isinstance(e, DataFetchError):
                 raise
             raise DataFetchError(f"Yahoo Finance 获取数据失败: {e}") from e
@@ -424,8 +445,15 @@ class YfinanceFetcher(BaseFetcher):
             行情字典，失败时返回 None
         """
         ticker = yf.Ticker(yf_code)
-        # 取近两日数据以计算涨跌幅
-        hist = ticker.history(period='2d')
+        # 取近两日数据以计算涨跌幅；遇到冷启动瞬时 429 限流时短退避重试一次
+        try:
+            hist = ticker.history(period='2d')
+        except Exception as exc:
+            if not self._is_rate_limit_error(exc):
+                raise
+            logger.warning("[Yfinance] Rate limited fetching %s (%s); retrying once after 3s", yf_code, exc)
+            time.sleep(3)
+            hist = yf.Ticker(yf_code).history(period='2d')
         if hist.empty:
             return None
         today_row = hist.iloc[-1]
@@ -680,8 +708,171 @@ class YfinanceFetcher(BaseFetcher):
             }
         return None
 
+    def _fetch_twse_index_fallback(
+        self,
+        name: str = '台湾加权指数',
+        return_code: str = 'TWII',
+    ) -> Optional[Dict[str, Any]]:
+        """Fallback to official TWSE endpoints for Taiwan TAIEX (TWII) when Yahoo ^TWII is unavailable.
+
+        Primary: TWSE RWD ``MI_5MINS_HIST`` (daily OHLC for the current month).
+        Secondary / month-boundary helper: TWSE OpenAPI ``FMTQIK`` (provides exact
+        ``TAIEX`` close and ``Change`` even on the first trading day of a month).
+        """
+        headers = {
+            "User-Agent": "Mozilla/5.0 (compatible; DSA/1.0; +https://github.com/ZhuLinsen/daily_stock_analysis)",
+            "Accept": "application/json",
+        }
+
+        def _parse_num(val: Any) -> Optional[float]:
+            if val is None:
+                return None
+            text = str(val).strip().replace(",", "")
+            if not text or text in {"-", "--", "N/A"}:
+                return None
+            try:
+                num = float(text)
+            except ValueError:
+                return None
+            return num if math.isfinite(num) else None
+
+        def _fetch_json(url: str) -> Any:
+            req = Request(url, headers=headers)
+            with urlopen(req, timeout=10) as response:
+                return json.loads(response.read().decode("utf-8", "ignore"))
+
+        latest_ohlc: Optional[Dict[str, Any]] = None
+        prev_close_from_hist: Optional[float] = None
+
+        # 1) Try TWSE MI_5MINS_HIST for full daily OHLC
+        try:
+            hist_payload = _fetch_json("https://www.twse.com.tw/rwd/zh/TAIEX/MI_5MINS_HIST?response=json")
+            if isinstance(hist_payload, dict) and hist_payload.get("stat") == "OK":
+                rows = hist_payload.get("data")
+                fields = hist_payload.get("fields") or []
+                if isinstance(rows, list) and rows:
+                    open_idx, high_idx, low_idx, close_idx = 1, 2, 3, 4
+                    for idx, col in enumerate(fields):
+                        col_s = str(col or "")
+                        if "開盤" in col_s or "open" in col_s.lower():
+                            open_idx = idx
+                        elif "最高" in col_s or "high" in col_s.lower():
+                            high_idx = idx
+                        elif "最低" in col_s or "low" in col_s.lower():
+                            low_idx = idx
+                        elif "收盤" in col_s or "close" in col_s.lower():
+                            close_idx = idx
+                    need_len = max(open_idx, high_idx, low_idx, close_idx) + 1
+                    for row in reversed(rows):
+                        if not isinstance(row, (list, tuple)) or len(row) < need_len:
+                            continue
+                        close_val = _parse_num(row[close_idx])
+                        if close_val is None or close_val <= 0:
+                            continue
+                        if latest_ohlc is None:
+                            latest_ohlc = {
+                                "date": str(row[0] or "").strip(),
+                                "open": _parse_num(row[open_idx]),
+                                "high": _parse_num(row[high_idx]),
+                                "low": _parse_num(row[low_idx]),
+                                "close": close_val,
+                            }
+                        else:
+                            prev_close_from_hist = close_val
+                            break
+        except (HTTPError, URLError, TimeoutError, OSError, ValueError) as exc:
+            logger.warning("[TWSE] Failed to fetch TW TAIEX MI_5MINS_HIST fallback: %s", exc)
+
+        if latest_ohlc is not None and prev_close_from_hist is not None and prev_close_from_hist > 0:
+            price = float(latest_ohlc["close"])
+            prev_close = float(prev_close_from_hist)
+            change = price - prev_close
+            change_pct = (change / prev_close) * 100.0
+            open_val = latest_ohlc["open"] if latest_ohlc["open"] is not None else prev_close
+            high_val = latest_ohlc["high"] if latest_ohlc["high"] is not None else price
+            low_val = latest_ohlc["low"] if latest_ohlc["low"] is not None else price
+            amplitude = ((high_val - low_val) / prev_close) * 100.0
+            logger.info(
+                "[TWSE] Fetched TW TAIEX index fallback succeeded (MI_5MINS_HIST): date=%s, close=%s",
+                latest_ohlc["date"],
+                price,
+            )
+            return {
+                'code': return_code,
+                'name': name,
+                'current': price,
+                'change': change,
+                'change_pct': change_pct,
+                'open': open_val,
+                'high': high_val,
+                'low': low_val,
+                'prev_close': prev_close,
+                'volume': 0.0,
+                'amount': 0.0,
+                'amplitude': amplitude,
+            }
+
+        # 2) Fallback / month-boundary helper: TWSE OpenAPI FMTQIK (provides TAIEX close + Change)
+        try:
+            fmt_payload = _fetch_json("https://openapi.twse.com.tw/v1/exchangeReport/FMTQIK")
+        except (HTTPError, URLError, TimeoutError, OSError, ValueError) as exc:
+            logger.warning("[TWSE] Failed to fetch TW TAIEX FMTQIK fallback: %s", exc)
+            return None
+
+        if not isinstance(fmt_payload, list) or not fmt_payload:
+            return None
+
+        for row in reversed(fmt_payload):
+            if not isinstance(row, dict):
+                continue
+            price = _parse_num(row.get("TAIEX") or row.get("ClosingIndex") or row.get("Close"))
+            change = _parse_num(row.get("Change"))
+            if price is None or price <= 0 or change is None:
+                continue
+            prev_close = price - change
+            if prev_close <= 0:
+                continue
+            change_pct = (change / prev_close) * 100.0
+            use_ohlc = latest_ohlc is not None and abs(float(latest_ohlc["close"]) - price) < 0.1
+            open_val = (
+                latest_ohlc["open"]
+                if (use_ohlc and latest_ohlc and latest_ohlc["open"] is not None)
+                else prev_close
+            )
+            high_val = (
+                latest_ohlc["high"]
+                if (use_ohlc and latest_ohlc and latest_ohlc["high"] is not None)
+                else max(price, prev_close)
+            )
+            low_val = (
+                latest_ohlc["low"]
+                if (use_ohlc and latest_ohlc and latest_ohlc["low"] is not None)
+                else min(price, prev_close)
+            )
+            amplitude = ((high_val - low_val) / prev_close) * 100.0
+            logger.info(
+                "[TWSE] Fetched TW TAIEX index fallback succeeded (FMTQIK): date=%s, close=%s",
+                row.get("Date"),
+                price,
+            )
+            return {
+                'code': return_code,
+                'name': name,
+                'current': price,
+                'change': change,
+                'change_pct': change_pct,
+                'open': open_val,
+                'high': high_val,
+                'low': low_val,
+                'prev_close': prev_close,
+                'volume': 0.0,
+                'amount': 0.0,
+                'amplitude': amplitude,
+            }
+        return None
+
     def _get_tw_main_indices(self, yf) -> Optional[List[Dict[str, Any]]]:
-        """获取台湾主要指数行情（加权指数 ^TWII、柜买指数 ^TWOII + TPEx OpenAPI 兜底）。"""
+        """获取台湾主要指数行情（加权指数 ^TWII + TWSE 兜底、柜买指数 ^TWOII + TPEx OpenAPI 兜底）。"""
         tw_indices = {
             'TWII': ('^TWII', '台湾加权指数'),
             'TWOII': ('^TWOII', '台湾柜买指数'),
@@ -694,7 +885,9 @@ class YfinanceFetcher(BaseFetcher):
                     item = self._fetch_yf_ticker_data(yf, yf_symbol, name, code)
                 except Exception as e:
                     logger.warning(f"[Yfinance] Failed to fetch TW index {name}: {e}")
-                if item is None and code == 'TWOII':
+                if item is None and code == 'TWII':
+                    item = self._fetch_twse_index_fallback(name=name, return_code=code)
+                elif item is None and code == 'TWOII':
                     item = self._fetch_tpex_index_fallback(name=name, return_code=code)
                 if item:
                     results.append(item)

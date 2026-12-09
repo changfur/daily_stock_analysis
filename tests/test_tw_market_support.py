@@ -239,6 +239,134 @@ def test_tw_main_indices_falls_back_to_tpex_openapi_when_yahoo_twoii_missing() -
     assert round(twoii["change_pct"], 2) == round(-17.26 / 293.23 * 100.0, 2)
 
 
+def test_tw_main_indices_falls_back_to_twse_when_yahoo_twii_rate_limited() -> None:
+    import io
+    import json
+
+    fetcher = YfinanceFetcher()
+
+    def fake_fetch(_yf, yf_code, name, return_code):
+        if return_code == "TWOII":
+            return {"code": "TWOII", "name": name, "current": 302.13}
+        raise RuntimeError("Too Many Requests. Rate limited.")
+
+    fetcher._fetch_yf_ticker_data = fake_fetch  # type: ignore[method-assign]
+
+    mi_5mins_payload = json.dumps({
+        "stat": "OK",
+        "fields": ["日期", "開盤指數", "最高指數", "最低指數", "收盤指數"],
+        "data": [
+            ["115/12/08", "38,663.35", "39,253.95", "38,243.98", "38,976.81"],
+            ["115/12/09", "38,880.00", "39,100.00", "38,456.00", "38,633.00"],
+        ],
+    }).encode("utf-8")
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    with patch("data_provider.yfinance_fetcher.urlopen", return_value=_FakeResp(mi_5mins_payload)):
+        tw_indices = fetcher.get_main_indices("tw") or []
+
+    by_code = {item["code"]: item for item in tw_indices}
+    assert set(by_code) == {"TWII", "TWOII"}
+    twii = by_code["TWII"]
+    assert twii["current"] == 38633.00
+    assert twii["open"] == 38880.00
+    assert twii["high"] == 39100.00
+    assert twii["low"] == 38456.00
+    assert round(twii["prev_close"], 2) == 38976.81
+    assert round(twii["change"], 2) == round(38633.00 - 38976.81, 2)
+
+
+def test_tw_twse_index_fallback_uses_fmtqik_on_month_first_day() -> None:
+    import io
+    import json
+
+    fetcher = YfinanceFetcher()
+
+    mi_single_row = json.dumps({
+        "stat": "OK",
+        "fields": ["日期", "開盤指數", "最高指數", "最低指數", "收盤指數"],
+        "data": [["116/01/02", "38,900.00", "39,120.00", "38,750.00", "39,050.00"]],
+    }).encode("utf-8")
+    fmtqik_payload = json.dumps([
+        {"Date": "1160102", "TAIEX": "39,050.00", "Change": "+150.00"},
+    ]).encode("utf-8")
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=10):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        if "MI_5MINS_HIST" in url:
+            return _FakeResp(mi_single_row)
+        return _FakeResp(fmtqik_payload)
+
+    with patch("data_provider.yfinance_fetcher.urlopen", side_effect=fake_urlopen):
+        twii = fetcher._fetch_twse_index_fallback()
+
+    assert twii is not None
+    assert twii["current"] == 39050.00
+    assert twii["change"] == 150.00
+    assert twii["prev_close"] == 38900.00
+    assert twii["open"] == 38900.00
+    assert twii["high"] == 39120.00
+    assert twii["low"] == 38750.00
+
+
+def test_yfinance_fetcher_retries_transient_rate_limit_error() -> None:
+    import types
+
+    class YFRateLimitError(Exception):
+        pass
+
+    fetcher = YfinanceFetcher()
+    calls = {"raw": 0, "idx": 0}
+    sample_df = pd.DataFrame(
+        {
+            "Open": [2110.0, 2120.0],
+            "High": [2135.0, 2140.0],
+            "Low": [2100.0, 2110.0],
+            "Close": [2130.0, 2120.0],
+            "Volume": [20_000_000, 26_000_000],
+        },
+        index=pd.to_datetime(["2026-12-08", "2026-12-09"]),
+    )
+
+    class _FakeTicker:
+        def __init__(self, symbol: str):
+            self.symbol = symbol
+
+        def history(self, **kwargs):
+            if "period" in kwargs:
+                calls["idx"] += 1
+                if calls["idx"] == 1:
+                    raise YFRateLimitError("Too Many Requests. Rate limited.")
+                return sample_df
+            calls["raw"] += 1
+            if calls["raw"] == 1:
+                raise YFRateLimitError("Too Many Requests. Rate limited.")
+            return sample_df
+
+    fake_yf = types.SimpleNamespace(Ticker=_FakeTicker)
+    with patch.dict("sys.modules", {"yfinance": fake_yf}), patch("time.sleep", return_value=None):
+        df = fetcher._fetch_raw_data("2330.TW", "2026-12-01", "2026-12-09")
+        idx_item = fetcher._fetch_yf_ticker_data(fake_yf, "^TWII", "台湾加权指数", "TWII")
+
+    assert len(df) == 2
+    assert calls["raw"] == 2
+    assert idx_item is not None and idx_item["current"] == 2120.0
+    assert calls["idx"] == 2
+
+
 def test_get_stock_name_skips_a_share_fetchers_for_tw_stocks() -> None:
     class _NameFetcher(BaseFetcher):
         def __init__(self, name: str, result: str = ""):
