@@ -3596,6 +3596,67 @@ class TestP3TaiwanDeepChipAndDailyUx(unittest.TestCase):
         self.assertTrue(en_bad.dashboard["data_perspective"]["price_sanity"]["ma_mismatch"])
         self.assertIn("secondary_buy_ma_anchor_mismatch_ma5", en_w)
 
+        # 22. Warm-yellow market light (>=55 / 偏暖) & sector-attribute '高风险成长板块' do not false-trigger guardrail,
+        #     and expanded dashboard card preserves substantive analysis_summary when one_sentence is bare '观望'
+        from datetime import date as _date
+        from src.services.daily_market_context import DailyMarketContextService, _extract_risk_tags
+        from src.daily_market_context_guardrail import apply_daily_market_context_guardrail
+
+        dmc_svc = DailyMarketContextService.__new__(DailyMarketContextService)
+        warm_ctx = dmc_svc._build_context_from_payload(
+            region="us",
+            trade_date=_date(2026, 12, 9),
+            payload={
+                "summary": "美股三大指数收红，费半大涨3.29%，VIX回落5.04%，下一交易日优先观察高风险成长板块及半导体延续性。",
+                "market_light": {
+                    "status": "yellow",
+                    "score": 59,
+                    "temperature_label": "偏暖",
+                    "guidance": "信号分化，控制仓位并等待量价确认。",
+                },
+            },
+            source="test",
+        )
+        self.assertIsNotNone(warm_ctx)
+        self.assertEqual(warm_ctx.risk_tags, [])
+        self.assertEqual(_extract_risk_tags("下一交易日关注高风险成长板块与high-risk growth sectors"), [])
+        self.assertIn("high_risk", _extract_risk_tags("大盘退潮，当前处于高风险阶段"))
+
+        ant_buy = AnalysisResult(
+            code="ANT", name="Anthropic, PBC", sentiment_score=68, trend_prediction="看多",
+            operation_advice="买入", decision_type="buy", report_language="zh",
+            analysis_summary="均线多头排列且业绩成长强劲，可分批布局。",
+            dashboard={"core_conclusion": {"one_sentence": "均线多头排列且业绩成长强劲，可分批布局。"}},
+        )
+        warm_adj = apply_daily_market_context_guardrail(
+            ant_buy,
+            daily_market_context=warm_ctx.to_safe_dict(),
+            report_language="zh",
+        )
+        self.assertEqual(warm_adj, [])
+        self.assertEqual(ant_buy.decision_type, "buy")
+        self.assertEqual(ant_buy.sentiment_score, 68)
+
+        # On a real red/high-risk day, softened bare '观望' falls back to 【大盘偏谨慎】 + analysis_summary in card rendering
+        red_adj = apply_daily_market_context_guardrail(
+            ant_buy,
+            daily_market_context={"region": "us", "summary": "大盘暴跌，高风险。", "risk_tags": ["high_risk"]},
+            report_language="zh",
+        )
+        self.assertIn("daily_market_context_buy_softened", red_adj)
+        self.assertEqual(ant_buy.dashboard["core_conclusion"]["one_sentence"], "观望")
+        svc_render = NotificationService.__new__(NotificationService)
+        svc_render._config = SimpleNamespace(
+            report_show_llm_model=False,
+            report_history_compare_n=0,
+            report_compact_unchanged=False,
+            notification_timezone="Asia/Taipei",
+        )
+        svc_render._report_show_llm_model = False
+        svc_render._report_summary_only = False
+        rendered_card = svc_render.generate_dashboard_report([ant_buy], report_date="2026-12-09")
+        self.assertIn("【大盘偏谨慎】均线多头排列且业绩成长强劲，可分批布局。", rendered_card)
+
 
 if __name__ == "__main__":
     unittest.main()

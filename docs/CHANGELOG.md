@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [修复] 修复大盘护栏误杀偏暖日买入信号：`src/services/daily_market_context.py` 在 `market_light.status="yellow"` 但 `score >= 55` 或 `temperature_label="偏暖"` 时不再强制打上 `conservative` 标签，并在 `_extract_risk_tags` 与 `daily_market_context_guardrail._is_conservative_context` 中豁免「高风险成长板块／高风险资产／high-risk growth sectors」等板块属性词组，避免如美股 `59/100 偏暖`（费半 `+3.29%`）日误将 `AMZN`/`ANT` 买入信号砍至 `52` 分观望；同时 `NotificationService.generate_dashboard_report` 在护栏把非持仓股 `one_sentence` 软化为裸词 `观望` 时，于展开卡片展示 `【大盘偏谨慎】+ analysis_summary` 保留实质结论。
 - [改进] 强化台股大盘与 Yahoo Finance 抗限流能力：`YfinanceFetcher._get_tw_main_indices` 为台湾加权指数（`^TWII`）新增官方 TWSE 兜底（优先 `MI_5MINS_HIST` 完整日线 OHLC，跨月首日或接口异常自动回退 `FMTQIK` OpenAPI），消除 Yahoo 限流导致的 `TWII: 行情缺失`；修复 `_fetch_raw_data` 的 `@retry` 对 `ConnectionError`/`TimeoutError`/`YFRateLimitError` 被提前包裹失效的问题，并对 `_fetch_yf_ticker_data` 增加一次 429 短退避重试，显著降低冷启动瞬时限流导致的个股日线降级。
 - [改进] 狙击点位均线锚点一致性校验与自动修复：`validate_sniper_price_sanity` 新增日线均线锚点比对（识别 `突破/站稳/回踩/跌破 MA5/10/20/60` 与英文同类锚定措辞，自动豁免 `周线/月线 MA`、`位于均线下方` 等非锚定表述及 `MA10/MA20` 复合区），当所填价格与锚定均线实值偏差超 6% 时标记 `ma_mismatch` 并触发既有 `repair_inverted_sniper_points` 轻量自修，消除如 `130 美元（突破 MA5）` 而实际 `MA5=145.68` 的点位说明矛盾。
 - [改进] 台股实盘巡检打磨：`build_offshore_chip_summary` 在台股融资融券与借券卖出余额资料日期早于当日交易日时自动追加 `（T-1）` / `(T-1)` 标注，避免午后运行误将前一日筹码解读为当日变动；`GeminiAnalyzer._format_prompt` 中文化分析师共识评级（如 `strong_buy` → `强力买入`，英文版去除下划线）消除报告中英混写；`NotificationService._format_report_now` 优先遵循 `NOTIFICATION_TIMEZONE`/`TZ` 并在 UTC 云端 Runner 自动对齐 `Asia/Taipei` 显示报告生成时间。

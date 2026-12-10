@@ -268,7 +268,9 @@ def _is_conservative_context(context: Any) -> bool:
         return True
     if str(context.get("position_cap") or "").strip():
         return True
-    summary = str(context.get("summary") or "")
+    from src.services.daily_market_context import _strip_non_market_high_risk_phrases
+
+    summary = _strip_non_market_high_risk_phrases(str(context.get("summary") or ""))
     lowered = summary.lower()
     return (
         any(marker in summary for marker in _CONSERVATIVE_TEXT_MARKERS_ZH)

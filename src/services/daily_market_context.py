@@ -897,6 +897,22 @@ def _extract_summary(payload: Mapping[str, Any], fallback_summary: Optional[str]
     return ""
 
 
+_NON_MARKET_HIGH_RISK_ZH = re.compile(
+    r"高[风風][险險](?:成长|成長|科技|弹性|彈性|偏好)?(?:板块|板塊|资产|資產|品种|品種|个股|個股|标的|標的|成长股|成長股|科技股|股票|行业|行業|资产类别|資產類別)"
+)
+_NON_MARKET_HIGH_RISK_EN = re.compile(
+    r"\bhigh[-\s]+risk\s+(?:growth|tech|beta|sector|sectors|asset|assets|stock|stocks|equit(?:y|ies)|name|names)\b",
+    re.IGNORECASE,
+)
+_WARM_TEMPERATURE_LABELS = frozenset({"偏暖", "暖", "偏强", "偏強", "强势", "強勢", "warm", "bullish", "strong"})
+
+
+def _strip_non_market_high_risk_phrases(text: str) -> str:
+    """Remove sector/asset-attribute phrases like '高风险成长板块' before market risk-tag scanning."""
+    cleaned = _NON_MARKET_HIGH_RISK_ZH.sub("", text)
+    return _NON_MARKET_HIGH_RISK_EN.sub("", cleaned)
+
+
 def _extract_market_light_signal_text(payload: Mapping[str, Any]) -> str:
     market_light = payload.get("market_light")
     if not isinstance(market_light, Mapping):
@@ -907,7 +923,18 @@ def _extract_market_light_signal_text(payload: Mapping[str, Any]) -> str:
     if status == "red":
         parts.append("high risk risk-off conservative")
     elif status == "yellow":
-        parts.append("conservative cautious wait for confirmation")
+        score_raw = market_light.get("score")
+        try:
+            score_val = float(score_raw) if score_raw is not None else None
+        except (TypeError, ValueError):
+            score_val = None
+        temp_label = str(market_light.get("temperature_label") or "").strip().lower()
+        is_warm_yellow = (
+            (score_val is not None and score_val >= 55.0)
+            or temp_label in _WARM_TEMPERATURE_LABELS
+        )
+        if not is_warm_yellow:
+            parts.append("conservative cautious wait for confirmation")
 
     guidance = market_light.get("guidance")
     if isinstance(guidance, str) and guidance.strip():
@@ -941,7 +968,7 @@ def _truncate(text: str, limit: int) -> str:
 
 
 def _extract_risk_tags(text: str) -> List[str]:
-    lowered = text.lower()
+    lowered = _strip_non_market_high_risk_phrases(text).lower()
     tags: List[str] = []
     for tag, patterns in _RISK_PATTERNS:
         if any(pattern.lower() in lowered for pattern in patterns):

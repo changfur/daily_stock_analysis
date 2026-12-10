@@ -1567,6 +1567,30 @@ class NotificationService(
                 # ========== 核心结论 ==========
                 core = dashboard.get('core_conclusion', {}) if dashboard else {}
                 one_sentence = core.get('one_sentence', result.analysis_summary)
+                if (
+                    isinstance(one_sentence, str)
+                    and one_sentence.strip().lower() in {"观望", "觀望", "watch", "관망"}
+                    and isinstance(getattr(result, "analysis_summary", None), str)
+                    and result.analysis_summary.strip()
+                    and result.analysis_summary.strip().lower() not in {"观望", "觀望", "watch", "관망"}
+                ):
+                    caution_prefix = (
+                        "[Cautious market] "
+                        if report_language == "en"
+                        else ("【大盘偏谨慎】" if report_language == "zh" else "[시장 신중] ")
+                    )
+                    phase_dec = dashboard.get("phase_decision") if isinstance(dashboard, dict) else None
+                    lims = phase_dec.get("data_limitations") if isinstance(phase_dec, dict) else None
+                    was_market_softened = isinstance(lims, list) and any(
+                        any(k in str(item) for k in ("大盘环境偏谨慎", "Market context is conservative", "시장 환경이 신중"))
+                        for item in lims
+                    )
+                    sum_text = result.analysis_summary.strip()
+                    one_sentence = (
+                        f"{caution_prefix}{sum_text}"
+                        if (was_market_softened and not sum_text.startswith(caution_prefix))
+                        else sum_text
+                    )
                 time_sense = core.get('time_sensitivity', labels['default_time_sensitivity'])
                 pos_advice = core.get('position_advice', {})
 
