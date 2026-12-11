@@ -191,6 +191,11 @@ class DailyMarketContextService:
                         return history_context
             return None
 
+        from src.core.stock_execution_context import is_current_stock_cancelled
+
+        if is_current_stock_cancelled():
+            return None
+
         with self._lock:
             if not force_refresh:
                 cached = self._cache.get(cache_key)
@@ -220,6 +225,9 @@ class DailyMarketContextService:
                 if history_context is not None:
                     self._cache[cache_key] = history_context
                     return history_context
+
+            if is_current_stock_cancelled():
+                return None
 
             generated = self._run_market_review_context(
                 region=normalized_region,

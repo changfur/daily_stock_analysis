@@ -4365,6 +4365,23 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             return result
         return result.text, result.model, result.usage
 
+    @staticmethod
+    def _resolve_default_llm_request_timeout(config: Any) -> int:
+        """Compute bounded per-request LiteLLM timeout (default 90s) so a hung primary model fails over to fallback."""
+        per_stock_budget = getattr(config, "per_stock_timeout_seconds", 300)
+        per_stock_budget_int = 300
+        if isinstance(per_stock_budget, (int, float)) and not isinstance(per_stock_budget, bool):
+            if per_stock_budget > 0:
+                per_stock_budget_int = int(per_stock_budget)
+        elif isinstance(per_stock_budget, str) and per_stock_budget.strip():
+            try:
+                parsed_budget = int(float(per_stock_budget.strip()))
+                if parsed_budget > 0:
+                    per_stock_budget_int = parsed_budget
+            except ValueError:
+                pass
+        return max(30, min(90, per_stock_budget_int // 3))
+
     def _call_litellm_impl(
         self,
         prompt: str,
@@ -4404,6 +4421,8 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         )
         requested_temperature = generation_config.get('temperature', 0.7)
         requested_timeout = generation_config.get("timeout")
+        if requested_timeout in (None, ""):
+            requested_timeout = self._resolve_default_llm_request_timeout(config)
 
         models_to_try = [config.litellm_model] + (config.litellm_fallback_models or [])
         models_to_try = [m for m in models_to_try if m]
@@ -5271,12 +5290,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 logger.debug(f"=== Full Prompt ({len(prompt)} chars) ===\n{prompt}\n=== End Prompt ===")
 
             # 设置生成配置（单次请求超时封顶 90s，防止主模型无声卡死耗尽 300s 单股预算而来不及切备援模型）
-            per_stock_budget = getattr(config, "per_stock_timeout_seconds", 300)
-            try:
-                per_stock_budget_int = int(per_stock_budget) if per_stock_budget else 300
-            except (TypeError, ValueError):
-                per_stock_budget_int = 300
-            llm_request_timeout = max(30, min(90, per_stock_budget_int // 3))
+            llm_request_timeout = self._resolve_default_llm_request_timeout(config)
             generation_config = {
                 "temperature": config.llm_temperature,
                 "max_output_tokens": 8192,

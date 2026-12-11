@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pandas as pd
 import yaml
@@ -3844,8 +3844,139 @@ class TestP3TaiwanDeepChipAndDailyUx(unittest.TestCase):
         en_phase_all = format_market_phase_prompt_section(phase_ctx, report_language="en")
         self.assertIn("数据限制", zh_phase_all)
         self.assertIn("不要写“明日开盘”", zh_phase_all)
+        self.assertIn("下一交易日 2026-12-11（周五）", zh_phase_all)
+        self.assertNotIn("（2026-12-11（周五））", zh_phase_all)
         self.assertIn("data limitations", en_phase_all)
-        self.assertIn("2026-12-11", en_phase_all)
+        self.assertIn("the next trading day 2026-12-11 (Fri)", en_phase_all)
+        self.assertNotIn("(2026-12-11 (Fri))", en_phase_all)
+
+        # 24. Run #33 timeout cascade fix:
+        #     (a) _call_litellm_impl enforces bounded default 90s per-request timeout on generate_text* calls
+        #         even inside a 300s StockCancellationToken so a hung primary model fails over to fallback;
+        #     (b) StockAnalysisPipeline.run pre-warms daily_market_context once per distinct market before
+        #         per-stock workers start;
+        #     (c) DailyMarketContextService.get_context fast-exits when the caller stock token is cancelled.
+        import time as _time
+        from src.core.pipeline import StockAnalysisPipeline
+        from src.core.stock_execution_context import (
+            StockCancellationToken,
+            set_current_stock_cancellation,
+        )
+
+        self.assertEqual(GeminiAnalyzer._resolve_default_llm_request_timeout(SimpleNamespace(per_stock_timeout_seconds=300)), 90)
+        self.assertEqual(GeminiAnalyzer._resolve_default_llm_request_timeout(SimpleNamespace(per_stock_timeout_seconds=150)), 50)
+        self.assertEqual(GeminiAnalyzer._resolve_default_llm_request_timeout(SimpleNamespace(per_stock_timeout_seconds=0)), 90)
+        self.assertEqual(GeminiAnalyzer._resolve_default_llm_request_timeout(MagicMock()), 90)
+
+        timeout_analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
+        timeout_analyzer._router = None
+        timeout_analyzer._litellm_available = True
+        timeout_cfg = SimpleNamespace(
+            litellm_model="gemini/gemini-3.6-flash",
+            litellm_fallback_models=["gemini/gemini-3.5-flash-lite"],
+            gemini_api_keys=["fake-key"],
+            anthropic_api_keys=[],
+            openai_api_keys=[],
+            deepseek_api_keys=[],
+            llm_model_list=[],
+            openai_base_url=None,
+            generation_backend="litellm",
+            generation_fallback_backend="litellm",
+            per_stock_timeout_seconds=300,
+        )
+        timeout_analyzer._get_runtime_config = lambda: timeout_cfg
+        seen_dispatches = []
+
+        def _fake_timeout_dispatch(model, kwargs, **_):
+            seen_dispatches.append((model, kwargs.get("timeout")))
+            if model == "gemini/gemini-3.6-flash":
+                raise TimeoutError("simulated primary read timeout at 90s")
+            return SimpleNamespace(
+                model=model,
+                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=20, total_tokens=30),
+                choices=[SimpleNamespace(message=SimpleNamespace(content="台股大盘复盘摘要"))],
+            )
+
+        tok_long = StockCancellationToken(_time.monotonic() + 295.0)
+        prev_tok = set_current_stock_cancellation(tok_long)
+        try:
+            with patch.object(timeout_analyzer, "_dispatch_litellm_completion", side_effect=_fake_timeout_dispatch):
+                gen_res = timeout_analyzer.generate_text_with_metadata("生成台股大盘复盘")
+        finally:
+            set_current_stock_cancellation(prev_tok)
+
+        self.assertIsNotNone(gen_res)
+        self.assertEqual(gen_res.text, "台股大盘复盘摘要")
+        self.assertEqual(len(seen_dispatches), 2)
+        self.assertEqual(seen_dispatches[0][0], "gemini/gemini-3.6-flash")
+        self.assertEqual(seen_dispatches[0][1], 90)
+        self.assertEqual(seen_dispatches[1][0], "gemini/gemini-3.5-flash-lite")
+        self.assertEqual(seen_dispatches[1][1], 90)
+
+        # Pre-warm daily_market_context once per distinct market before per-stock workers run
+        events_order = []
+        pipe_prewarm = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
+        pipe_prewarm.max_workers = 3
+        pipe_prewarm.daily_market_context_enabled = True
+        pipe_prewarm.query_source = "cli"
+        pipe_prewarm.analysis_phase = "auto"
+        pipe_prewarm.fetcher_manager = MagicMock()
+        pipe_prewarm.db = MagicMock()
+        pipe_prewarm.config = SimpleNamespace(
+            stock_list=["2330.TW", "2454.TW", "2408.TW", "2618.TW"],
+            refresh_stock_list=lambda: None,
+            per_stock_timeout_seconds=300,
+            single_stock_notify=False,
+            report_type="simple",
+            analysis_delay=0,
+            daily_market_context_enabled=True,
+            market_review_enabled=True,
+        )
+        pipe_prewarm._save_local_report = MagicMock()
+        pipe_prewarm._send_notifications = MagicMock()
+
+        def _track_prewarm(market, *, force_refresh=False, target_date=None):
+            events_order.append(("prewarm", market, target_date))
+            return None
+
+        def _track_stock(code, **kwargs):
+            events_order.append(("stock", code))
+            return None
+
+        pipe_prewarm._load_daily_market_context = MagicMock(side_effect=_track_prewarm)
+        pipe_prewarm.process_single_stock = MagicMock(side_effect=_track_stock)
+
+        ref_dt = datetime(2026, 12, 11, 13, 17, tzinfo=ZoneInfo("UTC"))
+        pipe_prewarm.run(
+            stock_codes=["2330.TW", "2454.TW", "2408.TW", "2618.TW"],
+            dry_run=False,
+            send_notification=False,
+            current_time=ref_dt,
+        )
+        self.assertEqual(pipe_prewarm._load_daily_market_context.call_count, 1)
+        self.assertEqual(events_order[0][0], "prewarm")
+        self.assertEqual(events_order[0][1], "tw")
+        self.assertEqual(events_order[0][2], _date(2026, 12, 11))
+        self.assertTrue(all(ev[0] == "stock" for ev in events_order[1:]))
+
+        # Cancelled stock token fast-exits DailyMarketContextService.get_context without running review
+        dmc_cancel = DailyMarketContextService(db_manager=MagicMock())
+        dmc_cancel.db.get_analysis_history.return_value = []
+        dmc_cancel._run_market_review_context = MagicMock()
+        cancelled_tok = StockCancellationToken(_time.monotonic() - 1.0)
+        cancelled_tok.cancel()
+        prev_cancel_tok = set_current_stock_cancellation(cancelled_tok)
+        try:
+            res_cancel = dmc_cancel.get_context(
+                region="tw",
+                config=SimpleNamespace(report_language="zh"),
+                notifier=MagicMock(),
+                target_date=_date(2026, 12, 11),
+            )
+        finally:
+            set_current_stock_cancellation(prev_cancel_tok)
+        self.assertIsNone(res_cancel)
+        dmc_cancel._run_market_review_context.assert_not_called()
 
 
 if __name__ == "__main__":

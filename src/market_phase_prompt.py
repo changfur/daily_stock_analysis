@@ -163,7 +163,7 @@ def _phase_rule_zh(ctx: Dict[str, Any], phase: str) -> str:
     date_hint = f"（{effective_date}）" if effective_date else ""
     next_trading_date = _format_iso_date_with_weekday(ctx.get("next_trading_date"), lang="zh")
     next_day_hint = (
-        f" 所有输出字段（含观察条件、下次检查时间、摘要、风险提示与数据限制）涉及后续开盘时一律使用下一交易日（{next_trading_date}），不要写“明日开盘”或休市日期。"
+        f" 所有输出字段（含观察条件、下次检查时间、摘要、风险提示与数据限制）涉及后续开盘时一律使用下一交易日 {next_trading_date}，不要写“明日开盘”或休市日期。"
         if next_trading_date
         else ""
     )
@@ -197,7 +197,7 @@ def _phase_rule_en(ctx: Dict[str, Any], phase: str) -> str:
     date_hint = f" ({effective_date})" if effective_date else ""
     next_trading_date = _format_iso_date_with_weekday(ctx.get("next_trading_date"), lang="en")
     next_day_hint = (
-        f" Across all output fields (including watch conditions, next check time, summary, risk alerts, and data limitations), reference the next trading day ({next_trading_date}) rather than assuming tomorrow is open."
+        f" Across all output fields (including watch conditions, next check time, summary, risk alerts, and data limitations), reference the next trading day {next_trading_date} rather than assuming tomorrow is open."
         if next_trading_date
         else ""
     )

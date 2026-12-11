@@ -4377,7 +4377,76 @@ class StockAnalysisPipeline:
             reset_run_diagnostic_context(diag_token)
             reset_frozen_target_date(token)
     
-    def _prefetch_batch_data(self, stock_codes: List[str], dry_run: bool) -> None:
+    def _prewarm_batch_daily_market_context(
+        self,
+        stock_codes: List[str],
+        *,
+        current_time: Optional[datetime] = None,
+        analysis_targets: Optional[List[AnalysisTarget]] = None,
+    ) -> None:
+        """Pre-warm shared daily market context once per batch market before per-stock timers start.
+
+        Prevents concurrent stock workers from piling up on ``DailyMarketContextService._lock``
+        and burning their individual ``per_stock_timeout_seconds`` budgets while the first
+        worker generates the shared market review.
+        """
+        if not stock_codes:
+            return
+        if getattr(self, "daily_market_context_enabled", True) is not True:
+            return
+        if getattr(self.config, "daily_market_context_enabled", True) is not True:
+            return
+        if getattr(self.config, "market_review_enabled", None) is not True:
+            return
+
+        seen_pairs: set[Tuple[str, Optional[date]]] = set()
+        for idx, code in enumerate(stock_codes):
+            if _is_current_stock_cancelled():
+                return
+            target = (
+                analysis_targets[idx]
+                if analysis_targets is not None and idx < len(analysis_targets)
+                else None
+            )
+            is_index = bool(target is not None and target.asset_type == ParseStatus.INDEX)
+            market = (
+                "cn"
+                if is_index
+                else get_market_for_stock(normalize_stock_code(code))
+            )
+            if not market:
+                continue
+            target_dt: Optional[date] = None
+            try:
+                phase_ctx = build_market_phase_context(
+                    market=market,
+                    current_time=current_time,
+                    trigger_source=getattr(self, "query_source", None),
+                    analysis_phase=getattr(self, "analysis_phase", "auto"),
+                )
+                phase_dict = phase_ctx.to_dict() if hasattr(phase_ctx, "to_dict") else {}
+                target_dt = self._coerce_daily_market_context_date(
+                    getattr(phase_ctx, "effective_daily_bar_date", None)
+                    or (phase_dict.get("effective_daily_bar_date") if isinstance(phase_dict, dict) else None)
+                )
+                if target_dt is None:
+                    target_dt = get_effective_trading_date(market, current_time=current_time)
+            except Exception:
+                target_dt = None
+            pair = (market, target_dt)
+            if pair in seen_pairs:
+                continue
+            seen_pairs.add(pair)
+            self._load_daily_market_context(market, target_date=target_dt)
+
+    def _prefetch_batch_data(
+        self,
+        stock_codes: List[str],
+        dry_run: bool,
+        *,
+        current_time: Optional[datetime] = None,
+        analysis_targets: Optional[List[AnalysisTarget]] = None,
+    ) -> None:
         # Small lists are cheaper to fetch individually.
         if len(stock_codes) >= 5:
             daily_prefetch_count = self.fetcher_manager.prefetch_daily_klines(stock_codes, days=30)
@@ -4397,6 +4466,12 @@ class StockAnalysisPipeline:
         # Issue #455: Skip name lookup for data-only runs.
         if not dry_run and not _is_current_stock_cancelled():
             self.fetcher_manager.prefetch_stock_names(stock_codes, use_bulk=False)
+        if not dry_run and not _is_current_stock_cancelled():
+            self._prewarm_batch_daily_market_context(
+                stock_codes,
+                current_time=current_time,
+                analysis_targets=analysis_targets,
+            )
 
     def run(
         self,
@@ -4515,12 +4590,22 @@ class StockAnalysisPipeline:
             if len(stock_codes) >= 5 or not dry_run:
                 if isinstance(executor, _DaemonThreadStockExecutor):
                     prefetch = executor.submit_prefetch(
-                        lambda _: self._prefetch_batch_data(stock_codes, dry_run)
+                        lambda _: self._prefetch_batch_data(
+                            stock_codes,
+                            dry_run,
+                            current_time=resume_reference_time,
+                            analysis_targets=analysis_targets,
+                        )
                     )
                     if prefetch is not None:
                         prefetch.result()
                 else:
-                    self._prefetch_batch_data(stock_codes, dry_run)
+                    self._prefetch_batch_data(
+                        stock_codes,
+                        dry_run,
+                        current_time=resume_reference_time,
+                        analysis_targets=analysis_targets,
+                    )
 
             future_to_code = {}
             for idx, code in enumerate(stock_codes):
