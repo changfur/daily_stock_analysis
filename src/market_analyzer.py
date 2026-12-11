@@ -2235,6 +2235,7 @@ Concept lagging: {bottom_concepts_text if bottom_concepts_text else "N/A"}"""
 - Use emoji sparingly in headings (at most one per heading)
 - The entire fixed shell, headings, guidance, and conclusion must be in {shell_language_label}
 - For forward-looking plans and triggers, always refer to the next trading day rather than assuming tomorrow is open
+- Anchor every index level or milestone reference strictly to the live index values above; never reuse outdated historical milestone nicknames
 {data_boundary_requirement}
 
 ---
@@ -2290,6 +2291,7 @@ Output the report content directly, no extra commentary.
 - {workflow_hint}
 - 不要重复列出已由系统注入的表格数据；正文负责解释表格背后的含义
 - 涉及后续开盘计划与观察条件时统一写“下一交易日”（若上方给出了具体下一交易日日期请直接使用），不要写“明日”或休市日期
+- 描述指数点位与整数关口时必须严格以实盘点位为准，禁止使用与当前点位量级不符的历史口语称谓（如当前已远高于该点位时仍称“万八”“两万点”等）
 {data_boundary_requirement}
 
 ---

@@ -3657,6 +3657,196 @@ class TestP3TaiwanDeepChipAndDailyUx(unittest.TestCase):
         rendered_card = svc_render.generate_dashboard_report([ant_buy], report_date="2026-12-09")
         self.assertIn("【大盘偏谨慎】均线多头排列且业绩成长强劲，可分批布局。", rendered_card)
 
+        # 23. Directional MA anchor checks (TSM/AMZN), sniper auto-repair 4096-token retry (AMD),
+        #     TW monthly revenue month-explicit anti-mixup prompt, market review milestone guard,
+        #     and all-field next-trading-day prompt rule
+        tsm_ctx = {"code": "TSM", "today": {"close": 324.26, "ma5": 340.51, "ma10": 354.62, "ma20": 358.61}}
+        tsm_dir_bad = AnalysisResult(
+            code="TSM", name="TSM", sentiment_score=45, trend_prediction="震荡",
+            operation_advice="观望", decision_type="hold", current_price=324.26, report_language="zh",
+            dashboard={
+                "battle_plan": {
+                    "sniper_points": {
+                        "ideal_buy": "310.00 美元（强支撑位附近）",
+                        "secondary_buy": "330.00 美元（突破 MA5 且放量确认后右侧跟随）",
+                        "stop_loss": "300.00 美元（跌破整数关口）",
+                        "take_profit": "365.00 美元（接近 MA20 压力位）",
+                    }
+                }
+            },
+        )
+        tsm_w = validate_sniper_price_sanity(tsm_dir_bad, tsm_ctx, emit_log=False)
+        self.assertTrue(tsm_dir_bad.dashboard["data_perspective"]["price_sanity"]["ma_mismatch"])
+        self.assertIn("secondary_buy_ma_direction_mismatch_ma5", tsm_w)
+
+        amzn_ctx = {"code": "AMZN", "today": {"close": 249.89, "ma5": 255.33, "ma10": 257.32, "ma20": 257.35}}
+        amzn_dir_bad = AnalysisResult(
+            code="AMZN", name="Amazon", sentiment_score=46, trend_prediction="震荡",
+            operation_advice="观望", decision_type="hold", current_price=249.89, report_language="zh",
+            dashboard={
+                "battle_plan": {
+                    "sniper_points": {
+                        "ideal_buy": "245.00 美元（回踩支撑位）",
+                        "secondary_buy": "251.50 美元（日线放量带长下影线站回 MA5 上方确认右侧止跌）",
+                        "stop_loss": "241.50 美元（跌破年线）",
+                        "take_profit": "268.00 美元（反弹阻力区）",
+                    }
+                }
+            },
+        )
+        amzn_w = validate_sniper_price_sanity(amzn_dir_bad, amzn_ctx, emit_log=False)
+        self.assertTrue(amzn_dir_bad.dashboard["data_perspective"]["price_sanity"]["ma_mismatch"])
+        self.assertIn("secondary_buy_ma_direction_mismatch_ma5", amzn_w)
+
+        # Rounding tolerance (0.005% below MA5), pullback, and negated phrasing must NOT false-trigger
+        amd_ok_ctx = {"code": "AMD", "today": {"close": 407.45, "ma5": 428.82}}
+        amd_ok_res = AnalysisResult(
+            code="AMD", name="AMD", sentiment_score=48, trend_prediction="看空",
+            operation_advice="观望", decision_type="hold", current_price=407.45, report_language="zh",
+            dashboard={
+                "battle_plan": {
+                    "sniper_points": {
+                        "ideal_buy": "420.00 美元（回踩 MA5 支撑企稳）",
+                        "secondary_buy": "428.80 美元（有效放量突破并站稳 MA5 均线后）",
+                        "stop_loss": "392.00 美元（跌破支撑）",
+                        "take_profit": "424.00 美元（未能突破 MA5 则逢高减仓）",
+                    }
+                }
+            },
+        )
+        validate_sniper_price_sanity(amd_ok_res, amd_ok_ctx, emit_log=False)
+        self.assertFalse(amd_ok_res.dashboard["data_perspective"]["price_sanity"]["ma_mismatch"])
+
+        en_dir_bad = AnalysisResult(
+            code="TSM", name="TSM", sentiment_score=45, trend_prediction="Sideways",
+            operation_advice="Watch", decision_type="hold", current_price=324.26, report_language="en",
+            dashboard={
+                "battle_plan": {
+                    "sniper_points": {
+                        "ideal_buy": "$310.00 (support)",
+                        "secondary_buy": "$330.00 (reclaim MA5 on strong volume)",
+                        "stop_loss": "$300.00",
+                        "take_profit": "$365.00",
+                    }
+                }
+            },
+        )
+        en_dir_w = validate_sniper_price_sanity(en_dir_bad, tsm_ctx, emit_log=False)
+        self.assertIn("secondary_buy_ma_direction_mismatch_ma5", en_dir_w)
+
+        # Auto-repair retries once when attempt 1 truncates before '}' and passes max_tokens=4096
+        amd_inv = AnalysisResult(
+            code="AMD", name="AMD", sentiment_score=48, trend_prediction="看空",
+            operation_advice="观望", decision_type="hold", current_price=407.45, report_language="zh",
+            dashboard={
+                "battle_plan": {
+                    "sniper_points": {
+                        "ideal_buy": "385.00 美元（强支撑位）",
+                        "secondary_buy": "428.80 美元（突破 MA5 后）",
+                        "stop_loss": "392.00 美元（跌破 400 美元缓冲）",
+                        "take_profit": "460.00 美元（目标位）",
+                    }
+                }
+            },
+        )
+        amd_inv_w = validate_sniper_price_sanity(amd_inv, amd_ok_ctx, emit_log=False)
+        self.assertTrue(amd_inv.dashboard["data_perspective"]["price_sanity"]["inverted"])
+        repair_calls = []
+
+        def _fake_retry_generate(prompt, max_tokens=2048, temperature=0.7):
+            repair_calls.append((prompt, max_tokens, temperature))
+            if len(repair_calls) == 1:
+                return '{"ideal_buy": "385.00 美元", "stop_loss": "370'
+            return (
+                '{"ideal_buy":"385.00 美元（强支撑位）",'
+                '"secondary_buy":"428.80 美元（突破 MA5 后）",'
+                '"stop_loss":"370.00 美元（跌破 385 美元支撑）",'
+                '"take_profit":"460.00 美元（目标位）"}'
+            )
+
+        with patch.object(analyzer, "generate_text", side_effect=_fake_retry_generate):
+            self.assertTrue(analyzer.repair_inverted_sniper_points(amd_inv, amd_ok_ctx, amd_inv_w))
+        self.assertEqual(len(repair_calls), 2)
+        self.assertEqual(repair_calls[0][1], 4096)
+        self.assertEqual(repair_calls[1][1], 4096)
+        self.assertIn("仅输出一行紧凑合法的 JSON 对象", repair_calls[1][0])
+        self.assertFalse(amd_inv.dashboard["data_perspective"]["price_sanity"]["inverted"])
+        self.assertEqual(amd_inv.dashboard["data_perspective"]["price_sanity"]["stop_loss"], 370.0)
+
+        # Fail-open cleanly when both attempts truncate
+        amd_inv2 = AnalysisResult(
+            code="AMD", name="AMD", sentiment_score=48, trend_prediction="看空",
+            operation_advice="观望", decision_type="hold", current_price=407.45, report_language="zh",
+            dashboard={
+                "battle_plan": {
+                    "sniper_points": {
+                        "ideal_buy": "385.00 美元",
+                        "stop_loss": "392.00 美元",
+                        "take_profit": "460.00 美元",
+                    }
+                }
+            },
+        )
+        validate_sniper_price_sanity(amd_inv2, amd_ok_ctx, emit_log=False)
+        with patch.object(analyzer, "generate_text", return_value='{"ideal_buy": "truncated') as mock_trunc:
+            self.assertFalse(analyzer.repair_inverted_sniper_points(amd_inv2, amd_ok_ctx))
+        self.assertEqual(mock_trunc.call_count, 2)
+
+        # TW monthly revenue prompt explicitly labels reporting month & warns against news-month mixup
+        rev_ctx = {
+            "code": "2330.TW",
+            "stock_name": "台积电",
+            "date": "2026-12-10",
+            "today": {"close": 2110.0, "ma5": 2080.0, "ma10": 2050.0, "ma20": 2010.0},
+            "tw_monthly_revenue": {
+                "year_month": "2026-10",
+                "monthly_revenue_billion_twd": 5868.90,
+                "mom_pct": 12.34,
+                "yoy_pct": 59.71,
+                "ytd_revenue_billion_twd": 49000.0,
+                "ytd_yoy_pct": 38.5,
+                "source": "TWSE OpenAPI",
+            },
+        }
+        rev_cfg = SimpleNamespace(
+            report_language="zh",
+            my_holdings="",
+            enable_realtime_quote=False,
+        )
+        with patch("src.analyzer.get_config", return_value=rev_cfg):
+            zh_rev_prompt = analyzer._format_prompt(rev_ctx, "台积电", report_language="zh")
+            en_rev_prompt = analyzer._format_prompt({**rev_ctx, "stock_name": "TSMC"}, "TSMC", report_language="en")
+        self.assertIn("| 2026-10 单月营收 |", zh_rev_prompt)
+        self.assertIn("严禁将 2026-10 官方表内数字误写成更新月份营收", zh_rev_prompt)
+        self.assertIn("| 2026-10 Monthly Revenue |", en_rev_prompt)
+        self.assertIn("never mislabel 2026-10 table figures as the newer month", en_rev_prompt)
+        self.assertEqual(_cjk_chars(en_rev_prompt), "")
+
+        # Market review prompt guards against outdated historical milestone nicknames
+        from src.market_analyzer import MarketAnalyzer, MarketOverview
+        ma_tw = MarketAnalyzer(region="tw")
+        ov_tw = MarketOverview(date="2026-12-10")
+        zh_review_prompt = ma_tw._build_review_prompt(ov_tw, [])
+        self.assertIn("禁止使用与当前点位量级不符的历史口语称谓", zh_review_prompt)
+        ma_tw._get_review_language = lambda: "en"
+        en_review_prompt = ma_tw._build_review_prompt(ov_tw, [])
+        self.assertIn("never reuse outdated historical milestone nicknames", en_review_prompt)
+
+        # Market phase prompt extends next-trading-day rule to all fields including data_limitations
+        from src.market_phase_prompt import format_market_phase_prompt_section
+        phase_ctx = {
+            "market": "tw",
+            "phase": "postmarket",
+            "effective_daily_bar_date": "2026-12-10",
+            "next_trading_date": "2026-12-11",
+        }
+        zh_phase_all = format_market_phase_prompt_section(phase_ctx, report_language="zh")
+        en_phase_all = format_market_phase_prompt_section(phase_ctx, report_language="en")
+        self.assertIn("数据限制", zh_phase_all)
+        self.assertIn("不要写“明日开盘”", zh_phase_all)
+        self.assertIn("data limitations", en_phase_all)
+        self.assertIn("2026-12-11", en_phase_all)
+
 
 if __name__ == "__main__":
     unittest.main()

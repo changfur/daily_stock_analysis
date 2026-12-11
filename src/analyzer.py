@@ -1330,14 +1330,24 @@ _SNIPER_PRICE_LABEL = re.compile(
     re.IGNORECASE,
 )
 _SNIPER_MA_ANCHOR_ZH = re.compile(
-    r"(?:突破|站稳|站穩|收复|收復|回踩|靠近|贴近|貼近|触及|觸及|看至|上看|测试|測試|跌破|失守|依托|依託|守住)"
+    r"(?P<verb>突破|站稳|站穩|站上|站回|收复|收復|重回|重返|回踩|靠近|贴近|貼近|触及|觸及|看至|上看|测试|測試|跌破|失守|依托|依託|守住)"
     r"(?:[^\n，。；;,()（）]{0,6}?)"
     r"(?<![A-Za-z0-9])(?P<ma_tok>MA\s*(?P<ma_num>5|10|20|60))(?![0-9A-Za-z])",
     re.IGNORECASE,
 )
 _SNIPER_MA_ANCHOR_EN = re.compile(
-    r"\b(?:break(?:out|ing)?\s+(?:above|below)|reclaim(?:ing)?|pull\s*back\s+to|pullback\s+to|retest(?:ing)?|near|at|hold(?:ing)?)\s+"
+    r"\b(?P<verb>break(?:out|ing)?\s+(?:above|below)|reclaim(?:ing)?|pull\s*back\s+to|pullback\s+to|retest(?:ing)?|near|at|hold(?:ing)?)\s+"
     r"(?<![A-Za-z0-9])(?P<ma_tok>MA\s*(?P<ma_num>5|10|20|60))(?![0-9A-Za-z])",
+    re.IGNORECASE,
+)
+_SNIPER_MA_ABOVE_VERBS_ZH = frozenset(
+    {"突破", "站稳", "站穩", "站上", "站回", "收复", "收復", "重回", "重返"}
+)
+_SNIPER_MA_ABOVE_VERBS_EN = frozenset(
+    {"breakout above", "break above", "breaking above", "reclaim", "reclaiming"}
+)
+_SNIPER_MA_NEGATION_PREFIX = re.compile(
+    r"(?:未|未能|无法|無法|尚未|难以|難以|不|not\s+|fail(?:ed|s)?\s+to\s+)\s*$",
     re.IGNORECASE,
 )
 _SNIPER_MA_CHAIN = re.compile(
@@ -1349,6 +1359,7 @@ _SNIPER_WEEKLY_MONTHLY_PREFIX = re.compile(
     re.IGNORECASE,
 )
 _SNIPER_MA_MISMATCH_THRESHOLD = 0.06
+_SNIPER_MA_DIRECTION_TOLERANCE = 0.005
 
 
 def _find_sniper_ma_anchor_mismatches(
@@ -1361,6 +1372,9 @@ def _find_sniper_ma_anchor_mismatches(
     Ignores weekly/monthly MAs (e.g. '周线MA10') and non-anchoring relative phrases
     (e.g. '位于MA20下方'). When a field chains multiple daily MAs (e.g. 'MA10/MA20'),
     passes as long as the price matches at least one of them within tolerance.
+    Also catches directional contradictions where an entry/target rationale explicitly
+    calls for a breakout/reclaim above a daily MA while the numeric price sits strictly
+    below that MA beyond rounding tolerance.
     """
     mismatches: List[str] = []
     for field_name in ("ideal_buy", "secondary_buy", "stop_loss", "take_profit"):
@@ -1368,39 +1382,64 @@ def _find_sniper_ma_anchor_mismatches(
         price_val = parsed_prices.get(field_name)
         if not isinstance(raw_val, str) or not raw_val.strip() or price_val is None:
             continue
-        anchors: List[str] = []
-        for pat in (_SNIPER_MA_ANCHOR_ZH, _SNIPER_MA_ANCHOR_EN):
+        anchors: Dict[str, bool] = {}
+        for is_en, pat in ((False, _SNIPER_MA_ANCHOR_ZH), (True, _SNIPER_MA_ANCHOR_EN)):
             for match in pat.finditer(raw_val):
                 ma_start = match.start("ma_tok")
                 prefix = raw_val[max(0, ma_start - 12):ma_start]
                 if _SNIPER_WEEKLY_MONTHLY_PREFIX.search(prefix):
                     continue
-                anchors.append(f"ma{match.group('ma_num')}")
+                verb_raw = match.group("verb") or ""
+                verb_norm = " ".join(verb_raw.lower().split()) if is_en else verb_raw
+                is_above_verb = (
+                    verb_norm in _SNIPER_MA_ABOVE_VERBS_EN
+                    if is_en
+                    else verb_norm in _SNIPER_MA_ABOVE_VERBS_ZH
+                )
+                verb_prefix = raw_val[max(0, match.start() - 12):match.start()]
+                require_above = bool(
+                    field_name in ("ideal_buy", "secondary_buy", "take_profit")
+                    and is_above_verb
+                    and not _SNIPER_MA_NEGATION_PREFIX.search(verb_prefix)
+                )
+                ma_key = f"ma{match.group('ma_num')}"
+                anchors[ma_key] = anchors.get(ma_key, False) or require_above
                 # Also collect chained MAs like "MA10/MA20" or "MA5或MA10"
                 cursor = match.end("ma_tok")
                 while True:
                     chain = _SNIPER_MA_CHAIN.match(raw_val[cursor:])
                     if not chain:
                         break
-                    anchors.append(f"ma{chain.group('ma_num')}")
+                    chain_key = f"ma{chain.group('ma_num')}"
+                    anchors[chain_key] = anchors.get(chain_key, False) or require_above
                     cursor += chain.end()
         if not anchors:
             continue
-        dedup_anchors = list(dict.fromkeys(anchors))
         known = [
-            (ma_key, float(price_references[ma_key]))
-            for ma_key in dedup_anchors
+            (ma_key, float(price_references[ma_key]), req_above)
+            for ma_key, req_above in anchors.items()
             if isinstance(price_references.get(ma_key), (int, float))
             and float(price_references[ma_key]) > 0
         ]
         if not known:
             continue
         closest_key, closest_diff = min(
-            ((ma_key, abs(price_val - ma_val) / ma_val) for ma_key, ma_val in known),
+            ((ma_key, abs(price_val - ma_val) / ma_val) for ma_key, ma_val, _ in known),
             key=lambda item: item[1],
         )
         if closest_diff > _SNIPER_MA_MISMATCH_THRESHOLD:
             mismatches.append(f"{field_name}_ma_anchor_mismatch_{closest_key}")
+            continue
+        above_known = [(ma_key, ma_val) for ma_key, ma_val, req_above in known if req_above]
+        if above_known and all(
+            price_val < ma_val * (1.0 - _SNIPER_MA_DIRECTION_TOLERANCE)
+            for _, ma_val in above_known
+        ):
+            closest_above_key, _ = min(
+                ((ma_key, abs(price_val - ma_val) / ma_val) for ma_key, ma_val in above_known),
+                key=lambda item: item[1],
+            )
+            mismatches.append(f"{field_name}_ma_direction_mismatch_{closest_above_key}")
     return mismatches
 
 
@@ -4746,7 +4785,8 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 "and take_profit is strictly ABOVE buy points.\n"
                 "2. Whenever a level's rationale anchors to a daily moving average (e.g. breakout above / reclaim / "
                 "pullback to MA5/MA10/MA20/MA60), its numeric price MUST match that MA reference value above (within 5%), "
-                "or rewrite the rationale/price so they agree.\n"
+                "and if the rationale says breakout above / reclaim an MA, the numeric price must be at or above that MA; "
+                "otherwise rewrite the rationale or price so they agree.\n"
                 "3. If only one entry zone is appropriate, set secondary_buy to \"N/A\". "
                 "Keep concise labels and explanations in the same style and currency. "
                 "Update risk_control and has_position only if they referenced an old conflicting stop-loss price.\n"
@@ -4767,44 +4807,80 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 f"当前 has_position：{curr_has_pos or '无'}\n\n"
                 "修正要求：\n"
                 "1. 严格满足 止损位 < 所有数值买入点（ideal_buy 与 secondary_buy），且目标位 > 买入点；\n"
-                "2. 点位说明若锚定具体日线均线（如突破/站稳/回踩/跌破 MA5/MA10/MA20/MA60），所填数值必须与上方对应均线参考价基本一致（偏差 ≤ 5%），否则请同步修正数值或改写说明；\n"
+                "2. 点位说明若锚定具体日线均线（如突破/站稳/站上/站回/回踩/跌破 MA5/MA10/MA20/MA60），所填数值必须与上方对应均线参考价基本一致（偏差 ≤ 5%），且若说明写突破/站上/站回/收复某均线，数值不得低于该均线，否则请同步修正数值或改写说明；\n"
                 "3. 参考 ATR14 波动缓冲与下方支撑合理拉开止损距离；若只需单一买点可将 secondary_buy 设为 \"N/A\"；\n"
                 "4. 仅修正点位及与旧止损价冲突的 risk_control / has_position 措辞，保持原有简洁格式与币别；\n"
                 "5. 仅输出一个合法 JSON 对象，包含键：\"ideal_buy\"、\"secondary_buy\"、\"stop_loss\"、\"take_profit\"、\"risk_control\"、\"has_position\"，不要附加额外解释。"
             )
 
-        try:
-            raw_text = self.generate_text(repair_prompt, max_tokens=2048, temperature=0.3)
-        except Exception as exc:
-            logger.info("[price_sanity] %s(%s) auto-repair LLM call failed (fail-open): %s", name, code, exc)
-            return False
-
-        if not isinstance(raw_text, str) or not raw_text.strip():
-            logger.info("[price_sanity] %s(%s) auto-repair returned empty response (fail-open)", name, code)
-            return False
-
-        cleaned = raw_text.strip()
-        if cleaned.startswith("```"):
-            cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
-            cleaned = re.sub(r"\s*```$", "", cleaned).strip()
-        start_idx = cleaned.find("{")
-        end_idx = cleaned.rfind("}")
-        if start_idx == -1 or end_idx <= start_idx:
-            logger.info("[price_sanity] %s(%s) auto-repair returned non-JSON text (len=%d, fail-open)", name, code, len(cleaned))
-            return False
-        json_snippet = cleaned[start_idx:end_idx + 1]
-
-        parsed: Any = None
-        try:
-            parsed = json.loads(json_snippet)
-        except Exception:
+        def _parse_repair_json(raw_response: Any) -> Tuple[Optional[Dict[str, Any]], str]:
+            if not isinstance(raw_response, str) or not raw_response.strip():
+                return None, "empty"
+            cleaned = raw_response.strip()
+            if cleaned.startswith("```"):
+                cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+                cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+            start_idx = cleaned.find("{")
+            end_idx = cleaned.rfind("}")
+            if start_idx == -1 or end_idx <= start_idx:
+                return None, (
+                    f"non-JSON text (len={len(cleaned)}, "
+                    f"has_open={start_idx != -1}, has_close={end_idx != -1})"
+                )
+            json_snippet = cleaned[start_idx:end_idx + 1]
             try:
-                import json_repair
-                parsed = json_repair.loads(json_snippet)
-            except Exception as parse_exc:
-                logger.info("[price_sanity] %s(%s) auto-repair JSON parse failed (%s, fail-open)", name, code, type(parse_exc).__name__)
+                obj = json.loads(json_snippet)
+            except Exception:
+                try:
+                    import json_repair
+                    obj = json_repair.loads(json_snippet)
+                except Exception as parse_exc:
+                    return None, f"JSON parse failed ({type(parse_exc).__name__})"
+            if not isinstance(obj, dict):
+                return None, "JSON root is not an object"
+            return obj, ""
+
+        parsed: Optional[Dict[str, Any]] = None
+        last_err_reason = ""
+        retry_suffix = (
+            "\n\nIMPORTANT: Output ONLY one compact single-line JSON object starting with '{' and ending with '}'."
+            if english
+            else "\n\n重要：仅输出一行紧凑合法的 JSON 对象，必须以 { 开头并以 } 结尾，不要输出任何额外说明。"
+        )
+        attempts = (
+            (repair_prompt, 4096, 0.3),
+            (repair_prompt + retry_suffix, 4096, 0.1),
+        )
+        for attempt_idx, (prompt_text, token_budget, temp) in enumerate(attempts):
+            try:
+                raw_text = self.generate_text(prompt_text, max_tokens=token_budget, temperature=temp)
+            except Exception as exc:
+                logger.info(
+                    "[price_sanity] %s(%s) auto-repair LLM call failed on attempt %d (fail-open): %s",
+                    name,
+                    code,
+                    attempt_idx + 1,
+                    exc,
+                )
                 return False
-        if not isinstance(parsed, dict):
+            parsed, last_err_reason = _parse_repair_json(raw_text)
+            if parsed is not None:
+                break
+            if attempt_idx == 0:
+                logger.info(
+                    "[price_sanity] %s(%s) auto-repair attempt 1 returned %s; retrying once",
+                    name,
+                    code,
+                    last_err_reason,
+                )
+
+        if parsed is None:
+            logger.info(
+                "[price_sanity] %s(%s) auto-repair failed after retry: %s (fail-open)",
+                name,
+                code,
+                last_err_reason,
+            )
             return False
 
         candidate_points: Dict[str, str] = {}
@@ -5658,10 +5734,12 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 | Metric | Value | Note |
 |------|------|------|
 | Reporting Month | {ym} | Monthly filing (due by 10th of following month) |
-| Monthly Revenue | NT${rev_bn / 10.0:,.2f}B | Official MOPS revenue |
-| MoM Change | {mom_txt} | Month-over-month momentum |
-| YoY Change | {yoy_txt} | Year-over-year growth (core catalyst for TW tech) |
+| {ym} Monthly Revenue | NT${rev_bn / 10.0:,.2f}B | Official MOPS revenue for {ym} only |
+| {ym} MoM Change | {mom_txt} | Month-over-month momentum |
+| {ym} YoY Change | {yoy_txt} | Year-over-year growth (core catalyst for TW tech) |
 | YTD Revenue / YoY | {ytd_b_en} / {ytd_yoy_txt} | Cumulative year-to-date trend |
+
+> Note: Always cite the exact reporting month ({ym}) when quoting this table. If news already reports a newer month's revenue, state each month separately and never mislabel {ym} table figures as the newer month.
 """
             else:
                 raw_note = str(tw_rev.get("note") or "")
@@ -5676,11 +5754,13 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 | 指标 | 数值 | 说明 |
 |------|------|------|
 | 资料年月 | {ym} | 台股每月 10 日前强制公告，为重要基本面催化 |
-| 当月营收 | {rev_bn:,.2f} 亿元新台币 | 官方合并营收口径 |
-| 月增率 (MoM) | {mom_txt} | 环比动能变化 |
-| 年增率 (YoY) | {yoy_txt} | 同比成长，台股科技/半导体核心观察指标 |
+| {ym} 单月营收 | {rev_bn:,.2f} 亿元新台币 | 官方合并营收口径（仅对应 {ym}） |
+| {ym} 月增率 (MoM) | {mom_txt} | 环比动能变化 |
+| {ym} 年增率 (YoY) | {yoy_txt} | 同比成长，台股科技/半导体核心观察指标 |
 | 累计营收 / 累计年增率 | {ytd_bn} 亿元新台币 / {ytd_yoy_txt} | 年初至今累计成长趋势 |
-{note_row}"""
+{note_row}
+> 提示：引用上表月营收时必须明确标注对应月份（{ym}）；若新闻已披露更新月份的营收，请分开标明各自月份，严禁将 {ym} 官方表内数字误写成更新月份营收。
+"""
 
         # 添加即将到来事件（财报日/除息日倒数）与分析师前瞻共识（台美/海外通用，ETF 跳过）
         upcoming_events = (
