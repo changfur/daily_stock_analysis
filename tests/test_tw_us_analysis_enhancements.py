@@ -4218,6 +4218,172 @@ class TestP3TaiwanDeepChipAndDailyUx(unittest.TestCase):
         self.assertEqual(dt_str2, "2026-12-15")
         self.assertEqual(fresh_only_periods, ["5d"])
 
+    def test_stream_hard_watchdog_and_transient_503_429_backoff_retry(self):
+        import threading as _threading
+        import time as _time
+        from src.analyzer import GeminiAnalyzer, _AllModelsFailedError, _is_transient_capacity_error
+
+        def _make_stub_analyzer():
+            a = GeminiAnalyzer.__new__(GeminiAnalyzer)
+            a._router = None
+            a._legacy_router_model_list = []
+            a._router_has_merged_extra_body = False
+            a._TRANSIENT_RETRY_BACKOFFS = (0.01, 0.02)
+            a._MID_STREAM_TRANSIENT_DELAY = 0.0
+            cfg = SimpleNamespace(
+                litellm_model="gemini/gemini-3.6-flash",
+                litellm_fallback_models=["gemini/gemini-3.5-flash-lite"],
+                llm_model_list=[],
+                llm_channels=[],
+                llm_temperature=0.7,
+                llm_prompt_cache_telemetry_enabled=False,
+                llm_prompt_cache_hints_enabled=False,
+                llm_prompt_cache_diagnostics_level="off",
+                gemini_api_key="test-key",
+                gemini_api_keys=["test-key"],
+                per_stock_timeout_seconds=300,
+            )
+            a._get_runtime_config = lambda: cfg
+            a._has_channel_config = lambda c: False
+            return a
+
+        # 1. Hard watchdog aborts a stream that blocks inside next() BEFORE chunk #1 arrives
+        #    (reproducing Run #44 TSM/AMZN where LiteLLM ignored timeout=90 on stream=True).
+        analyzer_hang = _make_stub_analyzer()
+        release_hang = _threading.Event()
+
+        class _PreFirstChunkHangingStream:
+            def __init__(self):
+                self.closed = False
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                # Block up to 5s unless released by close()
+                release_hang.wait(timeout=5.0)
+                raise StopIteration
+
+            def close(self):
+                self.closed = True
+                release_hang.set()
+
+        hanging_stream = _PreFirstChunkHangingStream()
+        hang_log = []
+
+        def _dispatch_hang(model, kwargs, **_):
+            hang_log.append((model, bool(kwargs.get("stream"))))
+            if model == "gemini/gemini-3.6-flash":
+                return hanging_stream
+            return iter([
+                SimpleNamespace(
+                    model="gemini-3.5-flash-lite",
+                    choices=[SimpleNamespace(delta=SimpleNamespace(content='{"rescued": true}'))],
+                )
+            ])
+
+        t0 = _time.monotonic()
+        with patch.object(analyzer_hang, "_dispatch_litellm_completion", side_effect=_dispatch_hang):
+            text, used_model, _ = analyzer_hang._call_litellm_impl(
+                "analyze TSM",
+                generation_config={"timeout": 0.12, "max_tokens": 256},
+                stream=True,
+            )
+        elapsed = _time.monotonic() - t0
+        self.assertEqual(text, '{"rescued": true}')
+        self.assertEqual(used_model, "gemini-3.5-flash-lite")
+        self.assertTrue(hanging_stream.closed)
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(
+            hang_log,
+            [
+                ("gemini/gemini-3.6-flash", True),
+                ("gemini/gemini-3.5-flash-lite", True),
+            ],
+        )
+
+        # 2. Primary times out (90s) and fallback hits 503 in round 1 -> round 2 backs off and
+        #    retries ONLY fallback (skipping the timed-out primary) and succeeds!
+        analyzer_503 = _make_stub_analyzer()
+        calls_503 = []
+        fallback_attempts = {"n": 0}
+
+        def _dispatch_timeout_then_503(model, kwargs, **_):
+            calls_503.append(model)
+            if model == "gemini/gemini-3.6-flash":
+                raise TimeoutError("simulated primary 90s timeout")
+            fallback_attempts["n"] += 1
+            if fallback_attempts["n"] == 1:
+                raise RuntimeError('GeminiException - {"error": {"code": 503, "status": "UNAVAILABLE"}}')
+            return SimpleNamespace(
+                model=model,
+                usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+                choices=[SimpleNamespace(message=SimpleNamespace(content='{"recovered_after_503": true}'))],
+            )
+
+        with patch.object(analyzer_503, "_dispatch_litellm_completion", side_effect=_dispatch_timeout_then_503):
+            out_503, used_503, _ = analyzer_503._call_litellm_impl(
+                "analyze 2330.TW",
+                generation_config={"timeout": 5.0, "max_tokens": 256},
+                stream=False,
+            )
+        self.assertEqual(out_503, '{"recovered_after_503": true}')
+        self.assertEqual(used_503, "gemini/gemini-3.5-flash-lite")
+        self.assertEqual(
+            calls_503,
+            [
+                "gemini/gemini-3.6-flash",
+                "gemini/gemini-3.5-flash-lite",
+                "gemini/gemini-3.5-flash-lite",
+            ],
+        )
+
+        # 3. Both models hit 503 for 2 rounds and succeed on round 3 (4s + 8s backoff schedule)
+        analyzer_wave = _make_stub_analyzer()
+        wave_calls = []
+        wave_counter = {"n": 0}
+
+        def _dispatch_two_waves(model, kwargs, **_):
+            wave_calls.append(model)
+            wave_counter["n"] += 1
+            if wave_counter["n"] <= 4:
+                raise RuntimeError("503 UNAVAILABLE high demand")
+            return SimpleNamespace(
+                model=model,
+                usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+                choices=[SimpleNamespace(message=SimpleNamespace(content='{"round3": true}'))],
+            )
+
+        with patch.object(analyzer_wave, "_dispatch_litellm_completion", side_effect=_dispatch_two_waves):
+            out_wave, _, _ = analyzer_wave._call_litellm_impl(
+                "analyze 2408.TW",
+                generation_config={"timeout": 5.0, "max_tokens": 256},
+                stream=False,
+            )
+        self.assertEqual(out_wave, '{"round3": true}')
+        self.assertEqual(len(wave_calls), 5)
+
+        # 4. Permanent auth error (401 / invalid_api_key) does NOT trigger backoff retry
+        self.assertFalse(_is_transient_capacity_error(RuntimeError("invalid_api_key status_code=401")))
+        self.assertTrue(_is_transient_capacity_error(RuntimeError("503 ServiceUnavailableError high demand")))
+        self.assertTrue(_is_transient_capacity_error(RuntimeError("429 Too Many Requests")))
+
+        analyzer_auth = _make_stub_analyzer()
+        auth_calls = []
+
+        def _dispatch_auth_fail(model, kwargs, **_):
+            auth_calls.append(model)
+            raise RuntimeError("invalid_api_key status_code=401")
+
+        with patch.object(analyzer_auth, "_dispatch_litellm_completion", side_effect=_dispatch_auth_fail):
+            with self.assertRaises(_AllModelsFailedError):
+                analyzer_auth._call_litellm_impl(
+                    "analyze 2618.TW",
+                    generation_config={"timeout": 5.0, "max_tokens": 256},
+                    stream=False,
+                )
+        self.assertEqual(len(auth_calls), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

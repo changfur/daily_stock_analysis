@@ -17,6 +17,8 @@ import math
 import re
 import time
 from dataclasses import dataclass
+from contextvars import copy_context
+import threading
 from typing import Optional, Dict, Any, List, Tuple, Callable, Union
 
 import litellm
@@ -41,7 +43,11 @@ from src.config import (
     get_explicit_llm_channel_model_provider,
     resolve_news_window_days,
 )
-from src.core.stock_execution_context import is_current_stock_cancelled, raise_if_stock_cancelled
+from src.core.stock_execution_context import (
+    get_current_stock_cancellation,
+    is_current_stock_cancelled,
+    raise_if_stock_cancelled,
+)
 from src.llm.hermes import (
     HERMES_CHANNEL_NAME,
     build_hermes_redaction_values,
@@ -328,6 +334,69 @@ def _is_timeout_exception(exc: BaseException) -> bool:
             return True
         cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
     return False
+
+
+def _is_transient_capacity_error(exc: BaseException) -> bool:
+    """Return True if ``exc`` looks like a transient upstream 503/429 capacity spike."""
+    permanent_markers = (
+        "invalid_api_key",
+        "invalid api key",
+        "authenticationerror",
+        "permissiondenied",
+        "insufficient_quota",
+        "insufficient_balance",
+        "billing",
+        "status_code=401",
+        "status_code=403",
+    )
+    transient_class_markers = (
+        "serviceunavailable",
+        "ratelimit",
+        "overloaded",
+        "internalservererror",
+        "badgateway",
+    )
+    transient_msg_markers = (
+        '"code": 503',
+        '"code":503',
+        " 503 ",
+        "503 ",
+        '"code": 429',
+        '"code":429',
+        " 429 ",
+        "429 ",
+        "unavailable",
+        "high demand",
+        "overloaded",
+        "resource_exhausted",
+        "too many requests",
+        "try again later",
+    )
+    cur: Optional[BaseException] = exc
+    matched = False
+    for _ in range(6):
+        if cur is None:
+            break
+        cls_name = type(cur).__name__.lower()
+        msg = str(cur).lower()
+        if any(m in cls_name or m in msg for m in permanent_markers):
+            return False
+        if any(m in cls_name for m in transient_class_markers) or any(m in msg for m in transient_msg_markers):
+            matched = True
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    return matched
+
+
+def _sleep_cancellable(seconds: float) -> None:
+    """Sleep up to ``seconds`` while checking stock cancellation every <= 0.5s."""
+    remaining = max(0.0, float(seconds))
+    deadline = time.monotonic() + remaining
+    while True:
+        raise_if_stock_cancelled()
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        time.sleep(min(0.5, left))
 
 
 class _AllModelsFailedError(Exception):
@@ -4484,249 +4553,382 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         last_usage: Dict[str, Any] = {}
         effective_system_prompt = system_prompt or self.TEXT_SYSTEM_PROMPT
         router_model_names = set(get_configured_llm_models(config.llm_model_list))
-        for model in models_to_try:
-            raise_if_stock_cancelled()
-            last_model = model
-            origins = route_deployment_origins(config.llm_model_list, model)
-            model_stream = bool(stream and not origins.has_hermes)
-            recovery_model_list = config.llm_model_list
-            legacy_router_model_list = getattr(self, "_legacy_router_model_list", None) or []
-            if legacy_router_model_list and model == config.litellm_model and not use_channel_router:
-                recovery_model_list = legacy_router_model_list
-            usage_model, usage_provider = resolved_model_provider_identity(model, recovery_model_list)
-            if usage_provider:
-                last_provider = usage_provider
+        backoff_schedule = tuple(
+            getattr(self, "_TRANSIENT_RETRY_BACKOFFS", (4.0, 8.0)) or ()
+        )
+        mid_stream_delay = float(getattr(self, "_MID_STREAM_TRANSIENT_DELAY", 2.0) or 0.0)
+        max_rounds = 1 + len(backoff_schedule)
+        timed_out_models: set[str] = set()
 
-            try:
-                def _attach_usage_audit(
-                    usage: Dict[str, Any],
-                    messages: List[Dict[str, Any]],
-                ) -> Dict[str, Any]:
-                    if audit_context is None:
-                        return filter_prompt_cache_telemetry(
-                            attach_message_hmacs(usage, messages),
-                            config,
-                        )
-                    effective_audit_context = dict(audit_context)
-                    effective_audit_context["provider"] = (
-                        usage.get("provider") or usage_provider
-                    )
-                    effective_audit_context["transport"] = (
-                        effective_audit_context.get("transport") or "litellm"
-                    )
-                    return filter_prompt_cache_telemetry(
-                        attach_legacy_message_stability_audit(
-                            usage,
-                            messages,
-                            effective_audit_context,
-                        ),
-                        config,
-                    )
+        def _execute_stream_with_deadline(
+            target_model: str,
+            stream_call_kwargs: Dict[str, Any],
+            target_recovery_model_list: List[Dict[str, Any]],
+            target_usage_model: Optional[str],
+            target_usage_provider: Optional[str],
+            budget_seconds: Optional[float],
+        ) -> Tuple[str, Dict[str, Any]]:
+            stream_ref: List[Any] = [None]
 
-                model_short = model.split("/")[-1] if "/" in model else model
-                extra = get_thinking_extra_body(model_short)
-                call_kwargs: Dict[str, Any] = {
-                    "model": model,
-                    "messages": [
-                        {"role": "system", "content": effective_system_prompt},
-                        {"role": "user", "content": prompt},
-                    ],
-                    "max_tokens": max_tokens,
-                }
-                if requested_timeout not in (None, ""):
-                    call_kwargs["timeout"] = requested_timeout
-                uses_router = (
-                    (use_channel_router and self._router and model in router_model_names)
-                    or (self._router and model == config.litellm_model and not use_channel_router)
-                )
-                if uses_router and getattr(self, "_router_has_merged_extra_body", False):
-                    recovery_model_list = apply_thinking_extra_body_to_model_list(recovery_model_list)
-                else:
-                    if not uses_router:
-                        try:
-                            keys = get_api_keys_for_model(model, config)
-                        except AttributeError:
-                            keys = []
-                        if keys:
-                            call_kwargs["api_key"] = keys[0]
-                        try:
-                            call_kwargs.update(extra_litellm_params(model, config))
-                        except AttributeError:
-                            pass
-                    merged_extra = merge_thinking_extra_body(call_kwargs, extra)
-                    if merged_extra is not None:
-                        call_kwargs["extra_body"] = merged_extra
-                call_kwargs = apply_litellm_generation_params(
-                    call_kwargs,
-                    model,
-                    requested_temperature,
-                    model_list=recovery_model_list,
-                )
-                route_context = build_provider_cache_route_context(
-                    model=model,
-                    provider=usage_provider,
-                    call_kwargs=call_kwargs,
-                    model_list=recovery_model_list,
-                    call_type="analysis",
-                )
-                hint_result = apply_prompt_cache_hints(call_kwargs, route_context, config)
-                call_kwargs = hint_result.call_kwargs
-                if requested_timeout not in (None, ""):
-                    call_kwargs["timeout"] = requested_timeout
-                if hint_result.diagnostics:
-                    logger.debug("[PromptCache] %s", hint_result.diagnostics)
-
-                _stream_text: Optional[str] = None
-                _stream_usage: Dict[str, Any] = {}
-
-                if model_stream:
-                    stream_started_at = time.monotonic()
+            def _close_stream_ref() -> None:
+                resp = stream_ref[0]
+                close_fn = getattr(resp, "close", None)
+                if callable(close_fn):
                     try:
-                        stream_response = call_litellm_with_param_recovery(
-                            lambda kwargs: self._dispatch_litellm_completion(
-                                model,
-                                kwargs,
-                                config=config,
-                                use_channel_router=use_channel_router,
-                                router_model_names=router_model_names,
-                            ),
-                            model=model,
-                            call_kwargs={**call_kwargs, "stream": True},
-                            model_list=recovery_model_list,
-                            cache_recovery=False,
-                            logger=logger,
-                        )
-                        stream_timeout_remaining: Optional[float] = None
-                        if requested_timeout not in (None, ""):
-                            try:
-                                budget = float(requested_timeout)
-                                if math.isfinite(budget) and budget > 0:
-                                    elapsed = time.monotonic() - stream_started_at
-                                    stream_timeout_remaining = max(0.01, budget - elapsed)
-                            except (TypeError, ValueError):
-                                stream_timeout_remaining = None
-                        _stream_text, _stream_usage = self._consume_litellm_stream(
-                            stream_response,
-                            model=model,
-                            usage_model=usage_model,
-                            provider=usage_provider,
-                            progress_callback=stream_progress_callback,
-                            timeout_seconds=stream_timeout_remaining,
-                        )
-                    except _LiteLLMStreamError as exc:
-                        if exc.timed_out:
-                            raise
-                        safe_error = self._sanitize_litellm_exception_text(exc, config=config, model=model)
-                        if exc.partial_received:
-                            logger.warning(
-                                "[LiteLLM] %s stream failed after partial output, retrying non-stream for same model: %s",
-                                model,
-                                safe_error,
-                            )
-                        else:
-                            logger.warning(
-                                "[LiteLLM] %s stream unavailable before first chunk, falling back to non-stream: %s",
-                                model,
-                                safe_error,
-                            )
-                        last_error = RuntimeError(f"{type(exc).__name__}: {safe_error}")
-                    except Exception as exc:
-                        raise_if_stock_cancelled()
-                        if _is_timeout_exception(exc):
-                            raise
-                        safe_error = self._sanitize_litellm_exception_text(exc, config=config, model=model)
-                        logger.warning(
-                            "[LiteLLM] %s stream request failed before first chunk, falling back to non-stream: %s",
-                            model,
-                            safe_error,
-                        )
+                        close_fn()
+                    except Exception:
+                        pass
 
-                if _stream_text is not None:
-                    actual_model = _stream_usage.get("response_model") or model
-                    last_response_text = _stream_text
-                    last_model = actual_model
-                    if _stream_usage.get("provider"):
-                        last_provider = _stream_usage["provider"]
-                    if usage_provider:
-                        _stream_usage.setdefault("provider", usage_provider)
-                    _stream_usage = _attach_usage_audit(_stream_usage, call_kwargs["messages"])
-                    if usage_provider:
-                        _stream_usage.setdefault("provider", usage_provider)
-                    _stream_usage["route_model"] = model
-                    last_usage = _stream_usage
-                    if response_validator is not None:
-                        response_validator(_stream_text)
-                    return _stream_text, actual_model, _stream_usage
-
-                response = call_litellm_with_param_recovery(
+            def _invoke_and_consume(started_at: float) -> Tuple[str, Dict[str, Any]]:
+                stream_response = call_litellm_with_param_recovery(
                     lambda kwargs: self._dispatch_litellm_completion(
-                        model,
+                        target_model,
                         kwargs,
                         config=config,
                         use_channel_router=use_channel_router,
                         router_model_names=router_model_names,
                     ),
-                    model=model,
-                    call_kwargs=call_kwargs,
-                    model_list=recovery_model_list,
+                    model=target_model,
+                    call_kwargs=stream_call_kwargs,
+                    model_list=target_recovery_model_list,
+                    cache_recovery=False,
                     logger=logger,
                 )
-
-                response_model, response_provider = self._resolve_response_model_provider(
-                    response,
-                    fallback_provider=usage_provider,
-                    configured_model=model,
-                    model_list=recovery_model_list,
+                stream_ref[0] = stream_response
+                remaining: Optional[float] = None
+                if budget_seconds is not None:
+                    remaining = max(0.01, budget_seconds - (time.monotonic() - started_at))
+                return self._consume_litellm_stream(
+                    stream_response,
+                    model=target_model,
+                    usage_model=target_usage_model,
+                    provider=target_usage_provider,
+                    progress_callback=stream_progress_callback,
+                    timeout_seconds=remaining,
                 )
-                actual_model = response_model or model
-                if response_model:
-                    last_model = actual_model
-                if response_provider:
-                    last_provider = response_provider
-                content = self._extract_completion_text(response)
-                if content:
-                    usage_messages = None if audit_context is not None else call_kwargs["messages"]
-                    usage = self._normalize_usage(
-                        extract_usage_payload(response),
-                        model=response_model or usage_model or model,
-                        provider=response_provider or usage_provider,
-                        messages=usage_messages,
+
+            started_at = time.monotonic()
+            if budget_seconds is None:
+                return _invoke_and_consume(started_at)
+
+            # Enforce a hard wall-clock deadline outside the blocking SSE iterator:
+            # LiteLLM's Gemini streaming client can ignore ``timeout`` while waiting
+            # for the first thinking chunk, blocking 200s+ inside next(stream).
+            done_event = threading.Event()
+            outcome: Dict[str, Any] = {}
+            worker_ctx = copy_context()
+
+            def _worker() -> None:
+                try:
+                    outcome["value"] = worker_ctx.run(_invoke_and_consume, started_at)
+                except BaseException as exc:  # noqa: BLE001 - propagate exact error to caller
+                    outcome["error"] = exc
+                finally:
+                    done_event.set()
+
+            thread = threading.Thread(
+                target=_worker,
+                name=f"litellm-stream-{target_model.split('/')[-1][:20]}",
+                daemon=True,
+            )
+            thread.start()
+            stream_deadline = started_at + budget_seconds
+            while not done_event.is_set():
+                if is_current_stock_cancelled():
+                    _close_stream_ref()
+                    raise_if_stock_cancelled()
+                rem = stream_deadline - time.monotonic()
+                if rem <= 0:
+                    _close_stream_ref()
+                    raise _LiteLLMStreamError(
+                        f"{target_model} stream exceeded wall-clock timeout ({budget_seconds:.0f}s)",
+                        partial_received=False,
+                        timed_out=True,
                     )
-                    if response_provider or usage_provider:
-                        usage["provider"] = response_provider or usage_provider
-                    if audit_context is not None:
-                        usage = _attach_usage_audit(usage, call_kwargs["messages"])
+                done_event.wait(timeout=min(0.25, rem))
+
+            if "error" in outcome:
+                raise outcome["error"]
+            return outcome["value"]
+
+        for round_idx in range(max_rounds):
+            round_models = (
+                [m for m in models_to_try if m not in timed_out_models]
+                if round_idx > 0
+                else list(models_to_try)
+            )
+            if not round_models:
+                break
+            round_had_transient = False
+
+            for model in round_models:
+                raise_if_stock_cancelled()
+                last_model = model
+                origins = route_deployment_origins(config.llm_model_list, model)
+                model_stream = bool(stream and not origins.has_hermes)
+                recovery_model_list = config.llm_model_list
+                legacy_router_model_list = getattr(self, "_legacy_router_model_list", None) or []
+                if legacy_router_model_list and model == config.litellm_model and not use_channel_router:
+                    recovery_model_list = legacy_router_model_list
+                usage_model, usage_provider = resolved_model_provider_identity(model, recovery_model_list)
+                if usage_provider:
+                    last_provider = usage_provider
+
+                try:
+                    def _attach_usage_audit(
+                        usage: Dict[str, Any],
+                        messages: List[Dict[str, Any]],
+                    ) -> Dict[str, Any]:
+                        if audit_context is None:
+                            return filter_prompt_cache_telemetry(
+                                attach_message_hmacs(usage, messages),
+                                config,
+                            )
+                        effective_audit_context = dict(audit_context)
+                        effective_audit_context["provider"] = (
+                            usage.get("provider") or usage_provider
+                        )
+                        effective_audit_context["transport"] = (
+                            effective_audit_context.get("transport") or "litellm"
+                        )
+                        return filter_prompt_cache_telemetry(
+                            attach_legacy_message_stability_audit(
+                                usage,
+                                messages,
+                                effective_audit_context,
+                            ),
+                            config,
+                        )
+
+                    model_short = model.split("/")[-1] if "/" in model else model
+                    extra = get_thinking_extra_body(model_short)
+                    call_kwargs: Dict[str, Any] = {
+                        "model": model,
+                        "messages": [
+                            {"role": "system", "content": effective_system_prompt},
+                            {"role": "user", "content": prompt},
+                        ],
+                        "max_tokens": max_tokens,
+                    }
+                    if requested_timeout not in (None, ""):
+                        call_kwargs["timeout"] = requested_timeout
+                    uses_router = (
+                        (use_channel_router and self._router and model in router_model_names)
+                        or (self._router and model == config.litellm_model and not use_channel_router)
+                    )
+                    if uses_router and getattr(self, "_router_has_merged_extra_body", False):
+                        recovery_model_list = apply_thinking_extra_body_to_model_list(recovery_model_list)
+                    else:
+                        if not uses_router:
+                            try:
+                                keys = get_api_keys_for_model(model, config)
+                            except AttributeError:
+                                keys = []
+                            if keys:
+                                call_kwargs["api_key"] = keys[0]
+                            try:
+                                call_kwargs.update(extra_litellm_params(model, config))
+                            except AttributeError:
+                                pass
+                        merged_extra = merge_thinking_extra_body(call_kwargs, extra)
+                        if merged_extra is not None:
+                            call_kwargs["extra_body"] = merged_extra
+                    call_kwargs = apply_litellm_generation_params(
+                        call_kwargs,
+                        model,
+                        requested_temperature,
+                        model_list=recovery_model_list,
+                    )
+                    route_context = build_provider_cache_route_context(
+                        model=model,
+                        provider=usage_provider,
+                        call_kwargs=call_kwargs,
+                        model_list=recovery_model_list,
+                        call_type="analysis",
+                    )
+                    hint_result = apply_prompt_cache_hints(call_kwargs, route_context, config)
+                    call_kwargs = hint_result.call_kwargs
+                    if requested_timeout not in (None, ""):
+                        call_kwargs["timeout"] = requested_timeout
+                    if hint_result.diagnostics:
+                        logger.debug("[PromptCache] %s", hint_result.diagnostics)
+
+                    _stream_text: Optional[str] = None
+                    _stream_usage: Dict[str, Any] = {}
+                    stream_budget: Optional[float] = None
+                    if requested_timeout not in (None, ""):
+                        try:
+                            parsed_budget = float(requested_timeout)
+                            if math.isfinite(parsed_budget) and parsed_budget > 0:
+                                stream_budget = parsed_budget
+                        except (TypeError, ValueError):
+                            stream_budget = None
+
+                    if model_stream:
+                        try:
+                            _stream_text, _stream_usage = _execute_stream_with_deadline(
+                                model,
+                                {**call_kwargs, "stream": True},
+                                recovery_model_list,
+                                usage_model,
+                                usage_provider,
+                                stream_budget,
+                            )
+                        except _LiteLLMStreamError as exc:
+                            if exc.timed_out:
+                                raise
+                            safe_error = self._sanitize_litellm_exception_text(exc, config=config, model=model)
+                            if exc.partial_received:
+                                logger.warning(
+                                    "[LiteLLM] %s stream failed after partial output, retrying non-stream for same model: %s",
+                                    model,
+                                    safe_error,
+                                )
+                            else:
+                                logger.warning(
+                                    "[LiteLLM] %s stream unavailable before first chunk, falling back to non-stream: %s",
+                                    model,
+                                    safe_error,
+                                )
+                            last_error = RuntimeError(f"{type(exc).__name__}: {safe_error}")
+                            if (
+                                _is_transient_capacity_error(exc)
+                                and mid_stream_delay > 0
+                                and (stream_budget is None or stream_budget > mid_stream_delay)
+                            ):
+                                _sleep_cancellable(mid_stream_delay)
+                        except Exception as exc:
+                            raise_if_stock_cancelled()
+                            if _is_timeout_exception(exc):
+                                raise
+                            safe_error = self._sanitize_litellm_exception_text(exc, config=config, model=model)
+                            logger.warning(
+                                "[LiteLLM] %s stream request failed before first chunk, falling back to non-stream: %s",
+                                model,
+                                safe_error,
+                            )
+                            if (
+                                _is_transient_capacity_error(exc)
+                                and mid_stream_delay > 0
+                                and (stream_budget is None or stream_budget > mid_stream_delay)
+                            ):
+                                _sleep_cancellable(mid_stream_delay)
+
+                    if _stream_text is not None:
+                        actual_model = _stream_usage.get("response_model") or model
+                        last_response_text = _stream_text
+                        last_model = actual_model
+                        if _stream_usage.get("provider"):
+                            last_provider = _stream_usage["provider"]
+                        if usage_provider:
+                            _stream_usage.setdefault("provider", usage_provider)
+                        _stream_usage = _attach_usage_audit(_stream_usage, call_kwargs["messages"])
+                        if usage_provider:
+                            _stream_usage.setdefault("provider", usage_provider)
+                        _stream_usage["route_model"] = model
+                        last_usage = _stream_usage
+                        if response_validator is not None:
+                            response_validator(_stream_text)
+                        return _stream_text, actual_model, _stream_usage
+
+                    response = call_litellm_with_param_recovery(
+                        lambda kwargs: self._dispatch_litellm_completion(
+                            model,
+                            kwargs,
+                            config=config,
+                            use_channel_router=use_channel_router,
+                            router_model_names=router_model_names,
+                        ),
+                        model=model,
+                        call_kwargs=call_kwargs,
+                        model_list=recovery_model_list,
+                        logger=logger,
+                    )
+
+                    response_model, response_provider = self._resolve_response_model_provider(
+                        response,
+                        fallback_provider=usage_provider,
+                        configured_model=model,
+                        model_list=recovery_model_list,
+                    )
+                    actual_model = response_model or model
                     if response_model:
-                        usage.setdefault("response_model", response_model)
-                    if response_provider or usage_provider:
-                        usage.setdefault("provider", response_provider or usage_provider)
-                    last_response_text = content
-                    last_model = actual_model
+                        last_model = actual_model
                     if response_provider:
                         last_provider = response_provider
-                    usage["route_model"] = model
-                    last_usage = usage
-                    if response_validator is not None:
-                        response_validator(content)
-                    return (content, actual_model, usage)
-                raise ValueError("LLM returned empty response")
+                    content = self._extract_completion_text(response)
+                    if content:
+                        usage_messages = None if audit_context is not None else call_kwargs["messages"]
+                        usage = self._normalize_usage(
+                            extract_usage_payload(response),
+                            model=response_model or usage_model or model,
+                            provider=response_provider or usage_provider,
+                            messages=usage_messages,
+                        )
+                        if response_provider or usage_provider:
+                            usage["provider"] = response_provider or usage_provider
+                        if audit_context is not None:
+                            usage = _attach_usage_audit(usage, call_kwargs["messages"])
+                        if response_model:
+                            usage.setdefault("response_model", response_model)
+                        if response_provider or usage_provider:
+                            usage.setdefault("provider", response_provider or usage_provider)
+                        last_response_text = content
+                        last_model = actual_model
+                        if response_provider:
+                            last_provider = response_provider
+                        usage["route_model"] = model
+                        last_usage = usage
+                        if response_validator is not None:
+                            response_validator(content)
+                        return (content, actual_model, usage)
+                    raise ValueError("LLM returned empty response")
 
-            except Exception as e:
-                raise_if_stock_cancelled()
-                if uses_router:
-                    router_model, router_provider = self._resolve_router_failure_identity(
-                        e,
-                        route_name=model,
-                        recovery_model_list=recovery_model_list,
+                except Exception as e:
+                    raise_if_stock_cancelled()
+                    if uses_router:
+                        router_model, router_provider = self._resolve_router_failure_identity(
+                            e,
+                            route_name=model,
+                            recovery_model_list=recovery_model_list,
+                        )
+                        if router_model:
+                            last_model = router_model
+                        if router_provider:
+                            last_provider = router_provider
+                    if (isinstance(e, _LiteLLMStreamError) and e.timed_out) or _is_timeout_exception(e):
+                        timed_out_models.add(model)
+                    elif _is_transient_capacity_error(e):
+                        round_had_transient = True
+                    safe_error = self._sanitize_litellm_exception_text(e, config=config, model=model)
+                    logger.warning("[LiteLLM] %s failed: %s", model, safe_error)
+                    last_error = RuntimeError(f"{type(e).__name__}: {safe_error}")
+                    continue
+
+            if not round_had_transient or round_idx >= len(backoff_schedule):
+                break
+            next_candidates = [m for m in models_to_try if m not in timed_out_models]
+            if not next_candidates:
+                break
+            backoff_s = float(backoff_schedule[round_idx])
+            token = get_current_stock_cancellation()
+            if token is not None:
+                rem_stock = token.remaining_seconds()
+                if rem_stock is not None and rem_stock < backoff_s + 15.0:
+                    logger.warning(
+                        "[LiteLLM] Skipping transient backoff retry (remaining stock budget %.1fs < %.1fs)",
+                        rem_stock,
+                        backoff_s + 15.0,
                     )
-                    if router_model:
-                        last_model = router_model
-                    if router_provider:
-                        last_provider = router_provider
-                safe_error = self._sanitize_litellm_exception_text(e, config=config, model=model)
-                logger.warning("[LiteLLM] %s failed: %s", model, safe_error)
-                last_error = RuntimeError(f"{type(e).__name__}: {safe_error}")
-                continue
+                    break
+            logger.warning(
+                "[LiteLLM] All models failed with transient 503/429 capacity error; backing off %.1fs before retry round %d/%d (models=%s)",
+                backoff_s,
+                round_idx + 2,
+                max_rounds,
+                ",".join(next_candidates),
+            )
+            _sleep_cancellable(backoff_s)
 
         raise _AllModelsFailedError(
             f"All LLM models failed (tried {len(models_to_try)} model(s)). Last error: {last_error}",
