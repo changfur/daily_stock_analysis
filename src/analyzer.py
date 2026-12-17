@@ -307,9 +307,27 @@ def _legacy_audit_marker_specs(
 class _LiteLLMStreamError(RuntimeError):
     """Internal error wrapper that records whether any text was streamed."""
 
-    def __init__(self, message: str, *, partial_received: bool = False):
+    def __init__(self, message: str, *, partial_received: bool = False, timed_out: bool = False):
         super().__init__(message)
         self.partial_received = partial_received
+        self.timed_out = timed_out
+
+
+def _is_timeout_exception(exc: BaseException) -> bool:
+    """Return True if ``exc`` or its immediate cause chain indicates a timeout."""
+    cur: Optional[BaseException] = exc
+    for _ in range(6):
+        if cur is None:
+            break
+        if isinstance(cur, TimeoutError):
+            return True
+        if "timeout" in type(cur).__name__.lower():
+            return True
+        msg = str(cur).lower()
+        if "timed out" in msg or "timeout" in msg and "exceeded" in msg:
+            return True
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    return False
 
 
 class _AllModelsFailedError(Exception):
@@ -4173,6 +4191,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         usage_model: Optional[str] = None,
         provider: Optional[str] = None,
         progress_callback: Optional[Callable[[int], None]] = None,
+        timeout_seconds: Optional[float] = None,
     ) -> Tuple[str, Dict[str, Any]]:
         """Consume a LiteLLM stream into a single text payload."""
         chunks: List[str] = []
@@ -4182,9 +4201,33 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         model_list = getattr(self._get_runtime_config(), "llm_model_list", [])
         chars_received = 0
         next_emit_at = 1
+        deadline: Optional[float] = None
+        if timeout_seconds is not None:
+            try:
+                timeout_val = float(timeout_seconds)
+                if math.isfinite(timeout_val) and timeout_val > 0:
+                    deadline = time.monotonic() + timeout_val
+            except (TypeError, ValueError):
+                deadline = None
+
+        def _close_stream() -> None:
+            close_fn = getattr(stream_response, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
         try:
             for chunk in stream_response:
+                raise_if_stock_cancelled()
+                if deadline is not None and time.monotonic() > deadline:
+                    _close_stream()
+                    raise _LiteLLMStreamError(
+                        f"{model} stream exceeded wall-clock timeout ({float(timeout_seconds):.0f}s)",
+                        partial_received=chars_received > 0,
+                        timed_out=True,
+                    )
                 chunk_model, chunk_provider = self._resolve_response_model_provider(
                     chunk,
                     fallback_provider=response_provider,
@@ -4211,10 +4254,15 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 if progress_callback and chars_received >= next_emit_at:
                     progress_callback(chars_received)
                     next_emit_at = chars_received + 160
+        except _LiteLLMStreamError:
+            raise
         except Exception as exc:
+            _close_stream()
+            raise_if_stock_cancelled()
             raise _LiteLLMStreamError(
                 f"{model} stream interrupted: {exc}",
                 partial_received=chars_received > 0,
+                timed_out=_is_timeout_exception(exc),
             ) from exc
 
         response_text = strip_leading_think_wrapper("".join(chunks))
@@ -4532,6 +4580,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 _stream_usage: Dict[str, Any] = {}
 
                 if model_stream:
+                    stream_started_at = time.monotonic()
                     try:
                         stream_response = call_litellm_with_param_recovery(
                             lambda kwargs: self._dispatch_litellm_completion(
@@ -4547,14 +4596,26 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                             cache_recovery=False,
                             logger=logger,
                         )
+                        stream_timeout_remaining: Optional[float] = None
+                        if requested_timeout not in (None, ""):
+                            try:
+                                budget = float(requested_timeout)
+                                if math.isfinite(budget) and budget > 0:
+                                    elapsed = time.monotonic() - stream_started_at
+                                    stream_timeout_remaining = max(0.01, budget - elapsed)
+                            except (TypeError, ValueError):
+                                stream_timeout_remaining = None
                         _stream_text, _stream_usage = self._consume_litellm_stream(
                             stream_response,
                             model=model,
                             usage_model=usage_model,
                             provider=usage_provider,
                             progress_callback=stream_progress_callback,
+                            timeout_seconds=stream_timeout_remaining,
                         )
                     except _LiteLLMStreamError as exc:
+                        if exc.timed_out:
+                            raise
                         safe_error = self._sanitize_litellm_exception_text(exc, config=config, model=model)
                         if exc.partial_received:
                             logger.warning(
@@ -4570,6 +4631,9 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                             )
                         last_error = RuntimeError(f"{type(exc).__name__}: {safe_error}")
                     except Exception as exc:
+                        raise_if_stock_cancelled()
+                        if _is_timeout_exception(exc):
+                            raise
                         safe_error = self._sanitize_litellm_exception_text(exc, config=config, model=model)
                         logger.warning(
                             "[LiteLLM] %s stream request failed before first chunk, falling back to non-stream: %s",
@@ -4957,46 +5021,81 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 target_ps = target_bp.setdefault("position_strategy", {})
                 if isinstance(target_ps, dict):
                     target_ps["risk_control"] = new_risk_ctrl.strip()
-            old_stop_val = ps.get("stop_loss")
-            new_stop_val = cand_ps.get("stop_loss")
-            checklist_items = target_bp.get("action_checklist")
-            if (
-                isinstance(checklist_items, list)
-                and isinstance(old_stop_val, (int, float))
-                and isinstance(new_stop_val, (int, float))
-                and abs(float(old_stop_val) - float(new_stop_val)) > 1e-6
-            ):
-                old_f = float(old_stop_val)
-                old_variant_set = {
-                    f"{old_f:.2f}",
-                    f"{old_f:.1f}",
-                    f"{old_f:g}",
-                    f"{old_f:,.2f}",
-                    f"{old_f:,.1f}",
-                }
-                if abs(old_f - round(old_f)) < 1e-6:
-                    old_variant_set.add(f"{int(round(old_f)):,d}")
-                old_num_variants = sorted(old_variant_set, key=len, reverse=True)
-                old_pat = re.compile(
-                    r"(?<![0-9.,])(?:" + "|".join(re.escape(v) for v in old_num_variants) + r")(?![0-9.])"
-                )
-                new_stop_fmt = f"{float(new_stop_val):.2f}"
-                stop_kw = ("止损", "止損", "stop", "防守", "防线", "防線")
-                synced_checklist = []
-                for item in checklist_items:
-                    if isinstance(item, str) and any(kw in item.lower() for kw in stop_kw):
-                        synced_checklist.append(old_pat.sub(new_stop_fmt, item))
-                    else:
-                        synced_checklist.append(item)
-                target_bp["action_checklist"] = synced_checklist
-
         new_has_pos = parsed.get("has_position")
-        if isinstance(new_has_pos, str) and new_has_pos.strip() and new_has_pos.strip().upper() != "N/A":
+        has_pos_replaced = bool(
+            isinstance(new_has_pos, str) and new_has_pos.strip() and new_has_pos.strip().upper() != "N/A"
+        )
+        if has_pos_replaced:
             target_cc = result.dashboard.setdefault("core_conclusion", {})
             if isinstance(target_cc, dict):
                 target_pa = target_cc.setdefault("position_advice", {})
                 if isinstance(target_pa, dict):
                     target_pa["has_position"] = new_has_pos.strip()
+
+        old_stop_val = ps.get("stop_loss")
+        new_stop_val = cand_ps.get("stop_loss")
+        if (
+            isinstance(old_stop_val, (int, float))
+            and isinstance(new_stop_val, (int, float))
+            and abs(float(old_stop_val) - float(new_stop_val)) > 1e-6
+        ):
+            old_f = float(old_stop_val)
+            old_variant_set = {
+                f"{old_f:.2f}",
+                f"{old_f:.1f}",
+                f"{old_f:g}",
+                f"{old_f:,.2f}",
+                f"{old_f:,.1f}",
+            }
+            if abs(old_f - round(old_f)) < 1e-6:
+                old_variant_set.add(f"{int(round(old_f)):,d}")
+            old_num_variants = sorted(old_variant_set, key=len, reverse=True)
+            old_pat = re.compile(
+                r"(?<![0-9.,])(?:" + "|".join(re.escape(v) for v in old_num_variants) + r")(?![0-9.])"
+            )
+            new_stop_fmt = f"{float(new_stop_val):.2f}"
+            stop_kw = ("止损", "止損", "stop", "防守", "防线", "防線", "风控", "風控")
+            clause_split_re = re.compile(r"([，,；;。！？!?])")
+
+            def _sync_stop_clauses(text: str) -> str:
+                parts = clause_split_re.split(text)
+                rebuilt = []
+                for part in parts:
+                    if part and any(kw in part.lower() for kw in stop_kw):
+                        rebuilt.append(old_pat.sub(new_stop_fmt, part))
+                    else:
+                        rebuilt.append(part)
+                return "".join(rebuilt)
+
+            if isinstance(target_bp, dict):
+                checklist_items = target_bp.get("action_checklist")
+                if isinstance(checklist_items, list):
+                    synced_checklist = []
+                    for item in checklist_items:
+                        if isinstance(item, str) and any(kw in item.lower() for kw in stop_kw):
+                            synced_checklist.append(old_pat.sub(new_stop_fmt, item))
+                        else:
+                            synced_checklist.append(item)
+                    target_bp["action_checklist"] = synced_checklist
+
+            target_cc = result.dashboard.get("core_conclusion")
+            if isinstance(target_cc, dict):
+                one_sent = target_cc.get("one_sentence")
+                if isinstance(one_sent, str) and one_sent.strip():
+                    target_cc["one_sentence"] = _sync_stop_clauses(one_sent)
+                target_pa = target_cc.get("position_advice")
+                if isinstance(target_pa, dict):
+                    no_pos = target_pa.get("no_position")
+                    if isinstance(no_pos, str) and no_pos.strip():
+                        target_pa["no_position"] = _sync_stop_clauses(no_pos)
+                    if not has_pos_replaced:
+                        has_pos = target_pa.get("has_position")
+                        if isinstance(has_pos, str) and has_pos.strip():
+                            target_pa["has_position"] = _sync_stop_clauses(has_pos)
+
+            existing_summary = getattr(result, "analysis_summary", None)
+            if isinstance(existing_summary, str) and existing_summary.strip():
+                result.analysis_summary = _sync_stop_clauses(existing_summary)
 
         # Remove previously prepended inverted warning before re-validating.
         warning_text = _build_sniper_inverted_warning(getattr(result, "report_language", "zh"))

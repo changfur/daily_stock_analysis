@@ -99,6 +99,45 @@ class TwAdrPremiumFetcher:
                 return entry[1], entry[2]
         return None
 
+    @staticmethod
+    def _extract_latest_close(hist: Any) -> Optional[Tuple[float, str]]:
+        if hist is None or getattr(hist, "empty", True) or "Close" not in hist.columns:
+            return None
+        valid = hist["Close"].dropna()
+        if valid.empty:
+            return None
+        price = float(valid.iloc[-1])
+        if not math.isfinite(price) or price <= 0:
+            return None
+        ts = valid.index[-1]
+        date_str = ts.strftime("%Y-%m-%d") if hasattr(ts, "strftime") else str(ts)[:10]
+        return price, date_str
+
+    @classmethod
+    def _expected_latest_close_date(cls, symbol: str) -> Optional[str]:
+        """Return expected latest settled bar date (YYYY-MM-DD) for ``symbol``."""
+        try:
+            from datetime import datetime, timedelta
+            from zoneinfo import ZoneInfo
+
+            normalized = str(symbol or "").strip().upper()
+            if normalized == cls.FX_SYMBOL:
+                return None
+            if normalized.endswith(".TW") or normalized.endswith(".TWO"):
+                now = datetime.now(ZoneInfo("Asia/Taipei"))
+                cutoff_hour = 14
+            else:
+                now = datetime.now(ZoneInfo("America/New_York"))
+                cutoff_hour = 16
+            cursor = now.date()
+            if cursor.weekday() >= 5 or now.hour < cutoff_hour:
+                cursor -= timedelta(days=1)
+                while cursor.weekday() >= 5:
+                    cursor -= timedelta(days=1)
+            return cursor.isoformat()
+        except Exception:
+            return None
+
     def _fetch_latest_close(self, symbol: str) -> Optional[Tuple[float, str]]:
         cached = self._read_cached_quote(symbol)
         if cached is not None:
@@ -106,17 +145,38 @@ class TwAdrPremiumFetcher:
         try:
             import yfinance as yf
 
-            hist = yf.Ticker(symbol).history(period="5d", auto_adjust=False)
-            if hist is None or hist.empty or "Close" not in hist.columns:
+            ticker = yf.Ticker(symbol)
+            primary: Optional[Tuple[float, str]] = None
+            primary_exc: Optional[Exception] = None
+            try:
+                primary = self._extract_latest_close(
+                    ticker.history(period="5d", auto_adjust=False)
+                )
+            except Exception as exc:  # noqa: BLE001 - try 2d fallback before failing open
+                primary_exc = exc
+
+            expected_date = self._expected_latest_close_date(symbol)
+            needs_refresh = primary is None or (
+                expected_date is not None and primary[1] < expected_date
+            )
+            chosen = primary
+            if needs_refresh:
+                try:
+                    fallback = self._extract_latest_close(
+                        ticker.history(period="2d", auto_adjust=False)
+                    )
+                    if fallback is not None and (primary is None or fallback[1] > primary[1]):
+                        chosen = fallback
+                except Exception as exc:  # noqa: BLE001 - keep primary if 2d fails
+                    if primary is None:
+                        primary_exc = exc
+
+            if chosen is None:
+                if primary_exc is not None:
+                    logger.info("[tw-adr] failed to fetch close for %s: %s", symbol, primary_exc)
                 return None
-            valid = hist["Close"].dropna()
-            if valid.empty:
-                return None
-            price = float(valid.iloc[-1])
-            if not math.isfinite(price) or price <= 0:
-                return None
-            ts = valid.index[-1]
-            date_str = ts.strftime("%Y-%m-%d") if hasattr(ts, "strftime") else str(ts)[:10]
+
+            price, date_str = chosen
             with self._lock:
                 self._quote_cache[symbol] = (time.time(), price, date_str)
             return price, date_str

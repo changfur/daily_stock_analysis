@@ -3978,6 +3978,246 @@ class TestP3TaiwanDeepChipAndDailyUx(unittest.TestCase):
         self.assertIsNone(res_cancel)
         dmc_cancel._run_market_review_context.assert_not_called()
 
+    def test_stream_wall_clock_timeout_and_m06_m07_m08_fixes(self):
+        import time as _time
+        from src.analyzer import AnalysisResult, GeminiAnalyzer, _LiteLLMStreamError, validate_sniper_price_sanity
+        from src.formatters import format_telegram_markdown
+        from src.market_analyzer import MarketAnalyzer, MarketIndex, MarketOverview
+
+        # 1. Stream wall-clock timeout aborts slow trickling stream and immediately fails over
+        #    to fallback model without wasting a second non-stream attempt on the stalled primary.
+        stream_analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
+        stream_analyzer._router = None
+        stream_analyzer._legacy_router_model_list = []
+        stream_analyzer._router_has_merged_extra_body = False
+        stream_cfg = SimpleNamespace(
+            litellm_model="gemini/gemini-3.6-flash",
+            litellm_fallback_models=["gemini/gemini-3.5-flash-lite"],
+            llm_model_list=[],
+            llm_channels=[],
+            llm_temperature=0.7,
+            llm_prompt_cache_telemetry_enabled=False,
+            llm_prompt_cache_hints_enabled=False,
+            llm_prompt_cache_diagnostics_level="off",
+            gemini_api_key="test-key",
+            gemini_api_keys=["test-key"],
+            per_stock_timeout_seconds=300,
+        )
+        stream_analyzer._get_runtime_config = lambda: stream_cfg
+        stream_analyzer._has_channel_config = lambda cfg: False
+
+        class _SlowTrickleStream:
+            def __init__(self):
+                self.closed = False
+                self._count = 0
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                self._count += 1
+                _time.sleep(0.06)
+                if self._count > 10:
+                    raise StopIteration
+                return SimpleNamespace(
+                    model="gemini-3.6-flash",
+                    choices=[SimpleNamespace(delta=SimpleNamespace(content="x"))],
+                )
+
+            def close(self):
+                self.closed = True
+
+        slow_stream = _SlowTrickleStream()
+        dispatch_log = []
+
+        def _fake_stream_dispatch(model, kwargs, **_):
+            dispatch_log.append((model, bool(kwargs.get("stream"))))
+            if model == "gemini/gemini-3.6-flash":
+                return slow_stream
+            if kwargs.get("stream"):
+                return iter([
+                    SimpleNamespace(
+                        model="gemini-3.5-flash-lite",
+                        choices=[SimpleNamespace(delta=SimpleNamespace(content='{"ok": true}'))],
+                    )
+                ])
+            return SimpleNamespace(
+                model=model,
+                usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+                choices=[SimpleNamespace(message=SimpleNamespace(content='{"ok": true}'))],
+            )
+
+        with patch.object(stream_analyzer, "_dispatch_litellm_completion", side_effect=_fake_stream_dispatch):
+            text, used_model, _usage = stream_analyzer._call_litellm_impl(
+                "analyze 2330.TW",
+                generation_config={"timeout": 0.1, "max_tokens": 256},
+                stream=True,
+            )
+
+        self.assertEqual(text, '{"ok": true}')
+        self.assertEqual(used_model, "gemini-3.5-flash-lite")
+        self.assertTrue(slow_stream.closed)
+        # Primary was NOT retried in non-stream mode after stream wall-clock timeout
+        self.assertEqual(
+            dispatch_log,
+            [
+                ("gemini/gemini-3.6-flash", True),
+                ("gemini/gemini-3.5-flash-lite", True),
+            ],
+        )
+
+        # Non-timeout mid-stream error (e.g. 503) STILL falls back to non-stream on the same model
+        retry_dispatch_log = []
+
+        def _fake_503_stream_dispatch(model, kwargs, **_):
+            retry_dispatch_log.append((model, bool(kwargs.get("stream"))))
+            if kwargs.get("stream"):
+                raise RuntimeError("503 ServiceUnavailableError")
+            return SimpleNamespace(
+                model=model,
+                usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+                choices=[SimpleNamespace(message=SimpleNamespace(content='{"recovered": true}'))],
+            )
+
+        with patch.object(stream_analyzer, "_dispatch_litellm_completion", side_effect=_fake_503_stream_dispatch):
+            rec_text, _, _ = stream_analyzer._call_litellm_impl(
+                "analyze 2454.TW",
+                generation_config={"timeout": 5.0, "max_tokens": 256},
+                stream=True,
+            )
+        self.assertEqual(rec_text, '{"recovered": true}')
+        self.assertEqual(
+            retry_dispatch_log,
+            [
+                ("gemini/gemini-3.6-flash", True),
+                ("gemini/gemini-3.6-flash", False),
+            ],
+        )
+
+        # 2. M-07: repair_inverted_sniper_points syncs one_sentence & analysis_summary stop-loss
+        #    clauses without clobbering unrelated prices (e.g. spot price) in other clauses.
+        repair_analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
+        amd_ctx = {
+            "code": "AMD",
+            "stock_name": "AMD",
+            "today": {"close": 392.0, "ma5": 398.0, "ma10": 405.0, "ma20": 412.0},
+            "ma_status": "空头排列",
+        }
+        amd_res = AnalysisResult(
+            code="AMD",
+            name="AMD",
+            sentiment_score=45,
+            trend_prediction="震荡",
+            operation_advice="观望",
+            decision_type="hold",
+            analysis_summary="现价 392.00 美元震荡，跌破 392 美元严格止损。",
+            report_language="zh",
+            dashboard={
+                "core_conclusion": {
+                    "one_sentence": "现价 392.00 美元偏弱，跌破 392 美元止损。",
+                    "position_advice": {
+                        "no_position": "空仓者等 350 美元企稳，跌破 392 美元止损。",
+                        "has_position": "持仓者以 392 美元防守。",
+                    },
+                },
+                "battle_plan": {
+                    "sniper_points": {
+                        "ideal_buy": "350.00 美元",
+                        "secondary_buy": "370.00 美元",
+                        "stop_loss": "392.00 美元",
+                        "take_profit": "430.00 美元",
+                    },
+                    "position_strategy": {"risk_control": "跌破 392 止损"},
+                    "action_checklist": ["✅ 检查项5：止损设在 392.00 美元"],
+                },
+            },
+        )
+        validate_sniper_price_sanity(amd_res, amd_ctx, emit_log=False)
+        repaired_json = (
+            '{"ideal_buy":"350.00 美元","secondary_buy":"370.00 美元",'
+            '"stop_loss":"330.00 美元","take_profit":"430.00 美元",'
+            '"risk_control":"跌破 330.00 美元止损","has_position":"持仓者以 330.00 美元作为硬止损。"}'
+        )
+        with patch.object(repair_analyzer, "generate_text", return_value=repaired_json):
+            ok = repair_analyzer.repair_inverted_sniper_points(amd_res, amd_ctx)
+        self.assertTrue(ok)
+        self.assertEqual(
+            amd_res.dashboard["core_conclusion"]["one_sentence"],
+            "现价 392.00 美元偏弱，跌破 330.00 美元止损。",
+        )
+        self.assertEqual(
+            amd_res.analysis_summary,
+            "现价 392.00 美元震荡，跌破 330.00 美元严格止损。",
+        )
+        self.assertIn("330.00", amd_res.dashboard["core_conclusion"]["position_advice"]["no_position"])
+        self.assertIn("330.00", amd_res.dashboard["battle_plan"]["action_checklist"][0])
+
+        # 3. M-06: format_telegram_markdown strips [dsa-market-region], and TW template review uses
+        #    consecutive headings + NOTIFICATION_TIMEZONE footer time.
+        tg_clean = format_telegram_markdown("[dsa-market-region]: # (tw)\n\n# 🎯 大盘复盘\n\n正文")
+        self.assertNotIn("dsa-market-region", tg_clean)
+        self.assertIn("*🎯 大盘复盘*", tg_clean)
+
+        from src.config import Config
+        with patch("src.market_analyzer.DataFetcherManager"):
+            tw_ma = MarketAnalyzer(
+                region="tw",
+                config=Config(report_language="zh", notification_timezone="Asia/Taipei"),
+            )
+        tw_overview = MarketOverview(
+            date="2026-12-17",
+            indices=[MarketIndex(code="TWII", name="台湾加权指数", current=38267.23, change=1400.0, change_pct=3.8)],
+        )
+        tw_tpl = tw_ma._generate_template_review(tw_overview, [])
+        self.assertIn("### 一、盘面总览", tw_tpl)
+        self.assertIn("### 二、指数结构", tw_tpl)
+        self.assertIn("### 三、消息催化", tw_tpl)
+        self.assertIn("### 四、策略框架", tw_tpl)
+        self.assertIn("### 五、风险提示", tw_tpl)
+        self.assertNotIn("### 七、风险提示", tw_tpl)
+
+        # 4. M-08: TwAdrPremiumFetcher refreshes via period="2d" when period="5d" returns stale bar
+        adr_fetcher = TwAdrPremiumFetcher()
+        stale_5d = pd.DataFrame(
+            {"Close": [323.20]},
+            index=pd.DatetimeIndex(["2026-12-14"]),
+        )
+        fresh_2d = pd.DataFrame(
+            {"Close": [323.20, 317.41]},
+            index=pd.DatetimeIndex(["2026-12-14", "2026-12-15"]),
+        )
+        history_periods = []
+
+        class _FakeAdrTicker:
+            def history(self, period="5d", auto_adjust=False):
+                history_periods.append(period)
+                return stale_5d if period == "5d" else fresh_2d
+
+        with patch("yfinance.Ticker", return_value=_FakeAdrTicker()), patch.object(
+            TwAdrPremiumFetcher, "_expected_latest_close_date", return_value="2026-12-15"
+        ):
+            price, dt_str = adr_fetcher._fetch_latest_close("TSM")
+        self.assertAlmostEqual(price, 317.41, places=2)
+        self.assertEqual(dt_str, "2026-12-15")
+        self.assertEqual(history_periods, ["5d", "2d"])
+
+        # When 5d is already fresh, skip redundant 2d fetch
+        adr_fetcher_fresh = TwAdrPremiumFetcher()
+        fresh_only_periods = []
+
+        class _FakeFreshTicker:
+            def history(self, period="5d", auto_adjust=False):
+                fresh_only_periods.append(period)
+                return fresh_2d
+
+        with patch("yfinance.Ticker", return_value=_FakeFreshTicker()), patch.object(
+            TwAdrPremiumFetcher, "_expected_latest_close_date", return_value="2026-12-15"
+        ):
+            price2, dt_str2 = adr_fetcher_fresh._fetch_latest_close("TSM")
+        self.assertAlmostEqual(price2, 317.41, places=2)
+        self.assertEqual(dt_str2, "2026-12-15")
+        self.assertEqual(fresh_only_periods, ["5d"])
+
 
 if __name__ == "__main__":
     unittest.main()

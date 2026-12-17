@@ -2408,7 +2408,7 @@ Output the report content directly, no extra commentary.
                 "tw": "Taiwan Market Recap",
             }
             market_name = market_names.get(self.region, "A-share Market Recap")
-            report = f"""## {overview.date} {market_name}
+            return f"""## {overview.date} {market_name}
 
 ### 1. Market Summary
 Today's {self._get_market_scope_name(template_language)} showed **{market_mood}**.
@@ -2423,9 +2423,8 @@ Market conditions can change quickly. The data above is for reference only and d
 {self._get_strategy_markdown_block(template_language)}
 
 ---
-*Review Time: {datetime.now().strftime('%H:%M')}*
+*Review Time: {self._format_template_review_time()}*
 """
-            return report
 
         market_labels = {"cn": "A股", "us": "美股", "hk": "港股", "jp": "日股", "kr": "韩股", "tw": "台股"}
         market_label = market_labels.get(self.region, "A股")
@@ -2470,6 +2469,20 @@ Market conditions can change quickly. The data above is for reference only and d
             if self.profile.has_market_stats
             else ""
         )
+        strategy_block = self._get_strategy_markdown_block(template_language)
+        if self.region == "tw" and not sector_section and not funds_section:
+            news_heading = "### 三、消息催化"
+            strategy_block = re.sub(
+                r"^###\s*六、",
+                "### 四、",
+                strategy_block,
+                count=1,
+                flags=re.MULTILINE,
+            )
+            risk_heading = "### 五、风险提示"
+        else:
+            news_heading = "### 五、消息催化"
+            risk_heading = "### 七、风险提示"
         return f"""{self._get_review_title(overview.date)}
 
 > 今日{market_label}市场整体呈现**{market_mood}**态势，优先观察{summary_focus}。
@@ -2482,17 +2495,41 @@ Market conditions can change quickly. The data above is for reference only and d
 {sector_section}
 {funds_section}
 
-### 五、消息催化
+{news_heading}
 - 暂无可用新闻时，应降低对题材持续性的确定性判断。
 
-{self._get_strategy_markdown_block(template_language)}
+{strategy_block}
 
-### 七、风险提示
+{risk_heading}
 - 市场有风险，投资需谨慎。以上数据仅供参考，不构成投资建议。
 
 ---
-*复盘时间: {datetime.now().strftime('%H:%M')}*
+*复盘时间: {self._format_template_review_time()}*
 """
+
+    def _format_template_review_time(self) -> str:
+        """Format template review footer time in configured timezone (Taipei on UTC runners)."""
+        import os
+        from datetime import timedelta
+        from zoneinfo import ZoneInfo
+
+        tz_name = (
+            str(getattr(self.config, "notification_timezone", "") or "").strip()
+            or (os.getenv("NOTIFICATION_TIMEZONE") or "").strip()
+            or (os.getenv("TZ") or "").strip()
+        )
+        if tz_name:
+            try:
+                return datetime.now(ZoneInfo(tz_name)).strftime("%H:%M")
+            except Exception:
+                pass
+        local_now = datetime.now().astimezone()
+        if local_now.utcoffset() == timedelta(0):
+            try:
+                return local_now.astimezone(ZoneInfo("Asia/Taipei")).strftime("%H:%M")
+            except Exception:
+                pass
+        return local_now.strftime("%H:%M")
     
     def _run_daily_review_parts(self) -> MarketLightReviewResult:
         """Run market review once and keep report/snapshot on the same overview."""

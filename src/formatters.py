@@ -899,8 +899,9 @@ def escape_telegram_non_link_markdown_chars(content: str) -> str:
 def format_telegram_markdown(content: str) -> str:
     """Convert common report Markdown to Telegram legacy Markdown."""
 
+    sanitized = strip_hidden_markdown_metadata(content)
     return _transform_outside_fenced_code_blocks(
-        content,
+        sanitized,
         _format_telegram_markdown_unprotected,
     ).strip()
 
