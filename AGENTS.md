@@ -39,6 +39,9 @@
 - 仓库协作 skill 真源：`.agents/skills/`（含 `analyze-pr`、`analyze-issue`、`fix-issue`，须带 YAML frontmatter 并引用 `AGENTS.md`）。
 - Copilot 入口：`.github/copilot-instructions.md` 与 `.github/instructions/*.instructions.md`；如与本文件冲突，以 `AGENTS.md` 为准。
 - 本地审查/分析产物：**默认直接输出在对话中，不落盘**；仅当用户明确要求存档时写入 `.reviews/`（已加入 `.gitignore`）。
+- **Session 長度自動提醒**（`.agents/hooks.json` ＋ `.agents/session_length_reminder.py`）：
+  - **僅當本輪剛收到** `[Session 長度自動提醒]` 系統注入訊息時（請勿僅因上下文存在歷史 `<CONTEXT_SUMMARY>` 摘要就每輪重複觸發），才於本輪回覆結尾簡短提醒使用者一次：
+    > ⚡ 目前對話已累積較多輪次，若當前階段任務告一段落（若有未提交變更或暫存待辦請先確認交接摘要），建議開啟新 Session 以節省 Token 消耗。
 - 根目录 `SKILL.md` 与 `docs/openclaw-skill-integration.md` 属于产品外部集成说明，不是仓库协作治理真源。
 - 修改 AI 协作治理资产后，必须执行：`python scripts/check_ai_assets.py`。
 

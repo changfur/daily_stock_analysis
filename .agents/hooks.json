@@ -1,0 +1,12 @@
+{
+  "session-length-reminder": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python session_length_reminder.py",
+        "timeout": 5
+      }
+    ]
+  }
+}
