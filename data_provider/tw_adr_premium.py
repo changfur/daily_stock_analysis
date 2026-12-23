@@ -138,6 +138,32 @@ class TwAdrPremiumFetcher:
         except Exception:
             return None
 
+    def _read_local_db_close(self, symbol: str) -> Optional[Tuple[float, str]]:
+        """Read latest settled close from local stock_daily cache (fail-open)."""
+        normalized = str(symbol or "").strip().upper()
+        if not normalized or normalized == self.FX_SYMBOL:
+            return None
+        try:
+            from src.storage import get_db
+
+            rows = get_db().get_latest_data(normalized, days=1)
+            if not rows:
+                return None
+            latest = rows[0]
+            close_val = getattr(latest, "close", None)
+            row_date = getattr(latest, "date", None)
+            if close_val is None or row_date is None:
+                return None
+            price = float(close_val)
+            if not math.isfinite(price) or price <= 0:
+                return None
+            date_str = row_date.isoformat() if hasattr(row_date, "isoformat") else str(row_date)[:10]
+            if len(date_str) < 10:
+                return None
+            return price, date_str[:10]
+        except Exception:
+            return None
+
     def _fetch_latest_close(self, symbol: str) -> Optional[Tuple[float, str]]:
         cached = self._read_cached_quote(symbol)
         if cached is not None:
@@ -170,6 +196,25 @@ class TwAdrPremiumFetcher:
                 except Exception as exc:  # noqa: BLE001 - keep primary if 2d fails
                     if primary is None:
                         primary_exc = exc
+
+            still_stale = chosen is None or (
+                expected_date is not None and chosen[1] < expected_date
+            )
+            if still_stale:
+                db_quote = self._read_local_db_close(symbol)
+                if (
+                    db_quote is not None
+                    and (expected_date is None or db_quote[1] <= expected_date)
+                    and (chosen is None or db_quote[1] > chosen[1])
+                ):
+                    logger.info(
+                        "[tw-adr] upgraded stale Yahoo close for %s (%s -> %s=%.2f) from local stock_daily",
+                        symbol,
+                        chosen[1] if chosen is not None else "none",
+                        db_quote[1],
+                        db_quote[0],
+                    )
+                    chosen = db_quote
 
             if chosen is None:
                 if primary_exc is not None:

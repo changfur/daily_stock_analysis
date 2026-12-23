@@ -18,6 +18,7 @@ import csv
 import json
 import logging
 import math
+import re
 import threading
 import time
 from datetime import datetime, timedelta
@@ -453,20 +454,91 @@ class YfinanceFetcher(BaseFetcher):
                 raise
             logger.warning("[Yfinance] Rate limited fetching %s (%s); retrying once after 3s", yf_code, exc)
             time.sleep(3)
-            hist = yf.Ticker(yf_code).history(period='2d')
-        if hist.empty:
+            ticker = yf.Ticker(yf_code)
+            hist = ticker.history(period='2d')
+        if hist is None or hist.empty:
             return None
-        today_row = hist.iloc[-1]
-        prev_row = hist.iloc[-2] if len(hist) > 1 else today_row
+
+        def _valid_close_hist(df: Any) -> Any:
+            if df is None or getattr(df, 'empty', True):
+                return df
+            if 'Close' in df.columns:
+                return df.dropna(subset=['Close'])
+            return df
+
+        def _row_date_iso(df: Any, pos: int) -> Optional[str]:
+            try:
+                ts = df.index[pos]
+                if hasattr(ts, 'strftime'):
+                    return ts.strftime('%Y-%m-%d')
+                text = str(ts).strip()
+                if len(text) >= 10 and text[4] == '-' and text[7] == '-':
+                    return text[:10]
+            except Exception:
+                return None
+            return None
+
+        valid_hist = _valid_close_hist(hist)
+        if valid_hist is None or valid_hist.empty:
+            return None
+
+        today_row = valid_hist.iloc[-1]
+        today_date_iso = _row_date_iso(valid_hist, -1)
+        prev_close: Optional[float] = None
+        if len(valid_hist) >= 2:
+            prev_close = float(valid_hist.iloc[-2]['Close'])
+        else:
+            # Yahoo period='2d' can occasionally return only 1 bar (e.g. around timezone/holiday
+            # boundaries); expand to period='5d' before falling back to fast_info.previous_close.
+            try:
+                hist_5d = _valid_close_hist(ticker.history(period='5d'))
+            except Exception:
+                hist_5d = None
+            if hist_5d is not None and not hist_5d.empty:
+                d5_latest = _row_date_iso(hist_5d, -1)
+                if len(hist_5d) >= 2 and (
+                    today_date_iso is None or d5_latest is None or d5_latest >= today_date_iso
+                ):
+                    valid_hist = hist_5d
+                    today_row = valid_hist.iloc[-1]
+                    today_date_iso = d5_latest
+                    prev_close = float(valid_hist.iloc[-2]['Close'])
+                elif today_date_iso is not None and d5_latest is not None and d5_latest < today_date_iso:
+                    cand_prev = float(hist_5d.iloc[-1]['Close'])
+                    if math.isfinite(cand_prev) and cand_prev > 0:
+                        prev_close = cand_prev
+
+            if prev_close is None:
+                try:
+                    fast_info = getattr(ticker, 'fast_info', None)
+                    if fast_info is not None:
+                        for key in ('previous_close', 'regularMarketPreviousClose', 'chartPreviousClose'):
+                            val = (
+                                fast_info.get(key)
+                                if isinstance(fast_info, dict)
+                                else getattr(fast_info, key, None)
+                            )
+                            if (
+                                isinstance(val, (int, float))
+                                and not isinstance(val, bool)
+                                and math.isfinite(float(val))
+                                and float(val) > 0
+                            ):
+                                prev_close = float(val)
+                                break
+                except Exception:
+                    pass
+
         price = float(today_row['Close'])
-        prev_close = float(prev_row['Close'])
+        if prev_close is None or not math.isfinite(prev_close) or prev_close <= 0:
+            prev_close = price
         change = price - prev_close
         change_pct = (change / prev_close) * 100 if prev_close else 0
         high = float(today_row['High'])
         low = float(today_row['Low'])
         # 振幅 = (最高 - 最低) / 昨收 * 100
         amplitude = ((high - low) / prev_close * 100) if prev_close else 0
-        return {
+        result_dict: Dict[str, Any] = {
             'code': return_code,
             'name': name,
             'current': price,
@@ -480,6 +552,9 @@ class YfinanceFetcher(BaseFetcher):
             'amount': 0.0,  # Yahoo Finance 不提供准确成交额
             'amplitude': amplitude,
         }
+        if today_date_iso:
+            result_dict['data_date'] = today_date_iso
+        return result_dict
 
     def get_main_indices(self, region: str = "cn") -> Optional[List[Dict[str, Any]]]:
         """
@@ -792,12 +867,13 @@ class YfinanceFetcher(BaseFetcher):
             high_val = latest_ohlc["high"] if latest_ohlc["high"] is not None else price
             low_val = latest_ohlc["low"] if latest_ohlc["low"] is not None else price
             amplitude = ((high_val - low_val) / prev_close) * 100.0
+            data_date = self._parse_tw_date_iso(latest_ohlc["date"])
             logger.info(
                 "[TWSE] Fetched TW TAIEX index fallback succeeded (MI_5MINS_HIST): date=%s, close=%s",
                 latest_ohlc["date"],
                 price,
             )
-            return {
+            result_dict: Dict[str, Any] = {
                 'code': return_code,
                 'name': name,
                 'current': price,
@@ -811,6 +887,9 @@ class YfinanceFetcher(BaseFetcher):
                 'amount': 0.0,
                 'amplitude': amplitude,
             }
+            if data_date:
+                result_dict['data_date'] = data_date
+            return result_dict
 
         # 2) Fallback / month-boundary helper: TWSE OpenAPI FMTQIK (provides TAIEX close + Change)
         try:
@@ -850,12 +929,13 @@ class YfinanceFetcher(BaseFetcher):
                 else min(price, prev_close)
             )
             amplitude = ((high_val - low_val) / prev_close) * 100.0
+            data_date = self._parse_tw_date_iso(row.get("Date"))
             logger.info(
                 "[TWSE] Fetched TW TAIEX index fallback succeeded (FMTQIK): date=%s, close=%s",
                 row.get("Date"),
                 price,
             )
-            return {
+            result_dict = {
                 'code': return_code,
                 'name': name,
                 'current': price,
@@ -869,10 +949,51 @@ class YfinanceFetcher(BaseFetcher):
                 'amount': 0.0,
                 'amplitude': amplitude,
             }
+            if data_date:
+                result_dict['data_date'] = data_date
+            return result_dict
         return None
 
+    @staticmethod
+    def _parse_tw_date_iso(raw_date: Any) -> Optional[str]:
+        """Parse ROC (e.g. '115/12/23', '1151223') or Gregorian date into 'YYYY-MM-DD'."""
+        text = str(raw_date or "").strip()
+        if not text:
+            return None
+        parts = re.split(r"[/\-.\s]+", text)
+        if len(parts) == 3 and all(p.isdigit() for p in parts):
+            year = int(parts[0])
+            if year < 1911:
+                year += 1911
+            month, day = int(parts[1]), int(parts[2])
+            if 1 <= month <= 12 and 1 <= day <= 31:
+                return f"{year:04d}-{month:02d}-{day:02d}"
+        digits = re.sub(r"\D", "", text)
+        if len(digits) == 7:
+            year = int(digits[:3]) + 1911
+            month, day = int(digits[3:5]), int(digits[5:7])
+            if 1 <= month <= 12 and 1 <= day <= 31:
+                return f"{year:04d}-{month:02d}-{day:02d}"
+        if len(digits) == 8:
+            year = int(digits[:4])
+            month, day = int(digits[4:6]), int(digits[6:8])
+            if 1 <= month <= 12 and 1 <= day <= 31:
+                return f"{year:04d}-{month:02d}-{day:02d}"
+        return None
+
+    @staticmethod
+    def _is_tw_post_market_settled() -> bool:
+        """Return True when Taiwan market is in post-market settled hours (Asia/Taipei)."""
+        try:
+            from zoneinfo import ZoneInfo
+
+            now_tw = datetime.now(ZoneInfo("Asia/Taipei"))
+            return now_tw.weekday() >= 5 or now_tw.hour >= 14
+        except Exception:
+            return False
+
     def _get_tw_main_indices(self, yf) -> Optional[List[Dict[str, Any]]]:
-        """获取台湾主要指数行情（加权指数 ^TWII + TWSE 兜底、柜买指数 ^TWOII + TPEx OpenAPI 兜底）。"""
+        """获取台湾主要指数行情（加权指数 ^TWII + 盘后官方 TWSE 自适应校准、柜买指数 ^TWOII + TPEx OpenAPI 兜底）。"""
         tw_indices = {
             'TWII': ('^TWII', '台湾加权指数'),
             'TWOII': ('^TWOII', '台湾柜买指数'),
@@ -887,6 +1008,25 @@ class YfinanceFetcher(BaseFetcher):
                     logger.warning(f"[Yfinance] Failed to fetch TW index {name}: {e}")
                 if item is None and code == 'TWII':
                     item = self._fetch_twse_index_fallback(name=name, return_code=code)
+                elif code == 'TWII' and isinstance(item, dict) and 'prev_close' in item and 'change_pct' in item:
+                    yf_suspicious = (
+                        abs(float(item.get('change_pct') or 0.0)) < 1e-6
+                        and float(item.get('amplitude') or 0.0) >= 0.3
+                    )
+                    if self._is_tw_post_market_settled() or yf_suspicious:
+                        twse_item = self._fetch_twse_index_fallback(name=name, return_code=code)
+                        if twse_item is not None:
+                            twse_date = twse_item.get('data_date')
+                            yf_date = item.get('data_date')
+                            if not yf_date or not twse_date or twse_date >= yf_date:
+                                logger.info(
+                                    "[TWSE] Upgraded TWII quote from Yahoo to official TWSE settled close "
+                                    "(date=%s, close=%.2f, change_pct=%.2f%%)",
+                                    twse_date or "unknown",
+                                    float(twse_item.get('current') or 0.0),
+                                    float(twse_item.get('change_pct') or 0.0),
+                                )
+                                item = twse_item
                 elif item is None and code == 'TWOII':
                     item = self._fetch_tpex_index_fallback(name=name, return_code=code)
                 if item:
