@@ -3637,14 +3637,19 @@ class TestP3TaiwanDeepChipAndDailyUx(unittest.TestCase):
         self.assertEqual(ant_buy.decision_type, "buy")
         self.assertEqual(ant_buy.sentiment_score, 68)
 
-        # On a real red/high-risk day, softened bare '观望' falls back to 【大盘偏谨慎】 + analysis_summary in card rendering
+        # On a real red/high-risk day, softened non-held buy uses concise softened one_sentence (no buy contradiction)
+        ant_buy.dashboard["core_conclusion"]["signal_type"] = "🟢买入信号"
         red_adj = apply_daily_market_context_guardrail(
             ant_buy,
             daily_market_context={"region": "us", "summary": "大盘暴跌，高风险。", "risk_tags": ["high_risk"]},
             report_language="zh",
         )
         self.assertIn("daily_market_context_buy_softened", red_adj)
-        self.assertEqual(ant_buy.dashboard["core_conclusion"]["one_sentence"], "观望")
+        self.assertEqual(ant_buy.dashboard["core_conclusion"]["signal_type"], "🟡持有观望")
+        self.assertEqual(
+            ant_buy.dashboard["core_conclusion"]["one_sentence"],
+            "【大盘偏谨慎】原买入信号已软化为观望，暂不开新仓，等待风险缓解或确认信号。",
+        )
         svc_render = NotificationService.__new__(NotificationService)
         svc_render._config = SimpleNamespace(
             report_show_llm_model=False,
@@ -3655,7 +3660,8 @@ class TestP3TaiwanDeepChipAndDailyUx(unittest.TestCase):
         svc_render._report_show_llm_model = False
         svc_render._report_summary_only = False
         rendered_card = svc_render.generate_dashboard_report([ant_buy], report_date="2026-12-09")
-        self.assertIn("【大盘偏谨慎】均线多头排列且业绩成长强劲，可分批布局。", rendered_card)
+        self.assertIn("【大盘偏谨慎】原买入信号已软化为观望，暂不开新仓，等待风险缓解或确认信号。", rendered_card)
+        self.assertNotIn("可分批布局", rendered_card)
 
         # 23. Directional MA anchor checks (TSM/AMZN), sniper auto-repair 4096-token retry (AMD),
         #     TW monthly revenue month-explicit anti-mixup prompt, market review milestone guard,
@@ -4383,6 +4389,278 @@ class TestP3TaiwanDeepChipAndDailyUx(unittest.TestCase):
                     stream=False,
                 )
         self.assertEqual(len(auth_calls), 2)
+
+    def test_market_softening_consistency_and_below_cost_stop_cleanup(self) -> None:
+        import json
+
+        from src.analyzer import AnalysisResult, GeminiAnalyzer, validate_sniper_price_sanity
+        from src.daily_market_context_guardrail import apply_daily_market_context_guardrail
+        from src.notification import NotificationService
+
+        # 1. Softened non-held stock (SPCX / NVDA style) syncs signal_type and keeps concise softened one_sentence
+        spcx = AnalysisResult(
+            code="SPCX",
+            name="Space Exploration Technologies",
+            sentiment_score=75,
+            trend_prediction="看多",
+            operation_advice="买入",
+            decision_type="buy",
+            report_language="zh",
+            analysis_summary="强势多头排列，空仓者可于 147.39 美元附近分批吸纳，严格设置止损位。",
+            dashboard={
+                "core_conclusion": {
+                    "one_sentence": "回踩147.39美元分批吸纳。",
+                    "signal_type": "🟢买入信号",
+                    "position_advice": {"no_position": "回踩147.39美元分批吸纳。"},
+                },
+                "battle_plan": {
+                    "sniper_points": {
+                        "ideal_buy": "147.39 美元",
+                        "stop_loss": "139.50 美元",
+                        "take_profit": "165.00 美元",
+                    },
+                    "position_strategy": {"suggested_position": "3成", "entry_plan": "分批吸纳", "risk_control": "跌破止损"},
+                },
+                "phase_decision": {"data_limitations": [], "confidence_reason": "多头趋势"},
+            },
+        )
+        adj = apply_daily_market_context_guardrail(
+            spcx,
+            daily_market_context={"region": "us", "summary": "美股普跌，高风险，偏防守。", "risk_tags": ["high_risk"]},
+            report_language="zh",
+        )
+        self.assertIn("daily_market_context_buy_softened", adj)
+        self.assertEqual(spcx.dashboard["core_conclusion"]["signal_type"], "🟡持有观望")
+        self.assertNotIn("分批吸纳", spcx.dashboard["core_conclusion"]["one_sentence"])
+
+        # 2. Legacy bare '观望' + market-softened limitation must NOT leak un-softened analysis_summary
+        #    in either full card or folded compact summary
+        legacy_nvda = AnalysisResult(
+            code="NVDA",
+            name="NVIDIA Corporation",
+            sentiment_score=52,
+            trend_prediction="震荡",
+            operation_advice="观望",
+            decision_type="hold",
+            report_language="zh",
+            current_price=134.93,
+            analysis_summary="建议投资者采取右侧分批建仓策略，在 130.74 美元支撑位附近逢低吸纳。",
+            dashboard={
+                "core_conclusion": {
+                    "one_sentence": "观望",
+                    "signal_type": "🟡持有观望",
+                    "position_advice": {
+                        "no_position": "大盘环境偏谨慎，暂不开新仓，等待风险缓解或确认信号。",
+                        "has_position": "仅保留小仓观察。",
+                    },
+                },
+                "battle_plan": {
+                    "sniper_points": {
+                        "ideal_buy": "130.74 美元",
+                        "stop_loss": "125.00 美元",
+                        "take_profit": "145.00 美元",
+                    }
+                },
+                "phase_decision": {
+                    "data_limitations": ["大盘环境偏谨慎/高风险，已软化激进买入建议。"],
+                },
+            },
+        )
+        svc = NotificationService.__new__(NotificationService)
+        svc._config = SimpleNamespace(
+            report_show_llm_model=False,
+            report_history_compare_n=0,
+            report_compact_unchanged=False,
+            notification_timezone="Asia/Taipei",
+        )
+        svc._report_show_llm_model = False
+        svc._report_summary_only = False
+        full_md = svc.generate_dashboard_report([legacy_nvda], report_date="2026-12-22")
+        self.assertIn("【大盘偏谨慎】大盘环境偏谨慎，暂不开新仓", full_md)
+        self.assertNotIn("右侧分批建仓", full_md)
+
+        compact_lines: list[str] = []
+        svc._append_compact_unchanged_section(
+            compact_lines,
+            [legacy_nvda],
+            history_by_code={"NVDA": [{"sentiment_score": 45, "operation_advice": "观望"}]},
+            labels={},
+            report_language="zh",
+        )
+        compact_md = "\n".join(compact_lines)
+        self.assertIn("【大盘偏谨慎】", compact_md)
+        self.assertNotIn("右侧分批建仓", compact_md)
+
+        # 3. English softening syncs signal_type and one_sentence cleanly
+        en_stock = AnalysisResult(
+            code="SPCX",
+            name="SpaceX",
+            sentiment_score=75,
+            trend_prediction="Bullish",
+            operation_advice="Buy now",
+            decision_type="buy",
+            report_language="en",
+            analysis_summary="Strong trend, buy on pullback to 147.39.",
+            dashboard={
+                "core_conclusion": {"one_sentence": "Buy on pullback to 147.39.", "signal_type": "🟢Buy Signal"},
+                "phase_decision": {"data_limitations": [], "confidence_reason": "Strong"},
+            },
+        )
+        en_adj = apply_daily_market_context_guardrail(
+            en_stock,
+            daily_market_context={"region": "us", "summary": "High risk market cooling.", "risk_tags": ["high_risk"]},
+            report_language="en",
+        )
+        self.assertIn("daily_market_context_buy_softened", en_adj)
+        self.assertEqual(en_stock.dashboard["core_conclusion"]["signal_type"], "🟡Hold and Watch")
+        self.assertIn("[Cautious market]", en_stock.dashboard["core_conclusion"]["one_sentence"])
+
+        # 4. Held stock keeps personal cost/stop one_sentence prefixed while syncing signal_type
+        held_stock = AnalysisResult(
+            code="AMZN",
+            name="Amazon",
+            sentiment_score=74,
+            trend_prediction="看多",
+            operation_advice="买入",
+            decision_type="buy",
+            report_language="zh",
+            dashboard={
+                "user_holding": {"is_held": True, "avg_cost": 268.97},
+                "core_conclusion": {
+                    "one_sentence": "持仓者继续持有并以246.00美元止损防线为底线。",
+                    "signal_type": "🟢买入信号",
+                    "position_advice": {"has_position": "继续持有，246.00止损。"},
+                },
+                "phase_decision": {"data_limitations": [], "confidence_reason": "多头"},
+            },
+        )
+        held_adj = apply_daily_market_context_guardrail(
+            held_stock,
+            daily_market_context={"region": "us", "summary": "大盘高风险。", "risk_tags": ["high_risk"]},
+            report_language="zh",
+        )
+        self.assertIn("daily_market_context_buy_softened", held_adj)
+        self.assertEqual(held_stock.dashboard["core_conclusion"]["signal_type"], "🟡持有观望")
+        self.assertTrue(held_stock.dashboard["core_conclusion"]["one_sentence"].startswith("【大盘偏谨慎】持仓者继续持有"))
+
+        # 5. price_sanity auto-repair below holding cost cleans '成本防线'/'保本线' while keeping genuine cost mentions
+        amzn_ctx = {
+            "code": "AMZN",
+            "today": {"close": 272.83, "ma5": 263.31, "ma10": 258.05, "ma20": 257.15},
+            "user_holding": {"is_held": True, "avg_cost": 268.97},
+        }
+        amzn_res = AnalysisResult(
+            code="AMZN",
+            name="Amazon.com, Inc.",
+            sentiment_score=72,
+            trend_prediction="看多",
+            operation_advice="持有",
+            decision_type="hold",
+            report_language="zh",
+            analysis_summary="持仓成本268.97美元，以268.97美元成本防线为底线。",
+            dashboard={
+                "user_holding": {"is_held": True, "avg_cost": 268.97},
+                "core_conclusion": {
+                    "one_sentence": "多头趋势延续且基本面稳健，持仓者继续持有并以268.97美元成本防线为底线。",
+                    "position_advice": {
+                        "has_position": "成本268.97美元，以268.97美元保本线止损。",
+                        "no_position": "等待回踩258.05美元，止损268.97美元。",
+                    },
+                },
+                "battle_plan": {
+                    "sniper_points": {
+                        "ideal_buy": "258.05美元（回踩MA10）",
+                        "secondary_buy": "250.00美元（深回踩）",
+                        "stop_loss": "268.97美元（成本防线）",
+                        "take_profit": "327.20美元（目标位）",
+                    },
+                    "position_strategy": {
+                        "risk_control": "跌破268.97美元保本线则主动止损。",
+                    },
+                    "action_checklist": [
+                        "✅ 检查项5：持仓成本与止损防御计划明确（268.97美元保本线）",
+                    ],
+                },
+            },
+        )
+        validate_sniper_price_sanity(amzn_res, amzn_ctx, emit_log=False)
+        self.assertTrue(amzn_res.dashboard["data_perspective"]["price_sanity"]["inverted"])
+
+        stub_analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
+        repair_json = json.dumps(
+            {
+                "ideal_buy": "258.05美元（回踩MA10）",
+                "secondary_buy": "250.00美元（深回踩）",
+                "stop_loss": "246.00美元（跌破支撑成本防线）",
+                "take_profit": "327.20美元（目标位）",
+                "risk_control": "跌破246.00美元成本防线即止损。",
+                "has_position": "成本268.97美元且严格以246.00美元保本线止损。",
+            },
+            ensure_ascii=False,
+        )
+        with patch.object(stub_analyzer, "generate_text", return_value=repair_json):
+            repaired = stub_analyzer.repair_inverted_sniper_points(amzn_res, amzn_ctx)
+        self.assertTrue(repaired)
+        self.assertEqual(
+            amzn_res.dashboard["core_conclusion"]["one_sentence"],
+            "多头趋势延续且基本面稳健，持仓者继续持有并以246.00美元止损防线为底线。",
+        )
+        self.assertEqual(
+            amzn_res.dashboard["battle_plan"]["action_checklist"][0],
+            "✅ 检查项5：持仓成本与止损防御计划明确（246.00美元止损线）",
+        )
+        # Cost basis 268.97 inside LLM-replaced has_position must be preserved while 246.00 label is cleaned
+        self.assertIn("成本268.97美元", amzn_res.dashboard["core_conclusion"]["position_advice"]["has_position"])
+        self.assertIn("246.00美元风控线止损", amzn_res.dashboard["core_conclusion"]["position_advice"]["has_position"])
+        self.assertNotIn("保本线", amzn_res.dashboard["core_conclusion"]["position_advice"]["has_position"])
+        self.assertNotIn("成本防线", amzn_res.dashboard["battle_plan"]["sniper_points"]["stop_loss"])
+        self.assertNotIn("成本防线", amzn_res.dashboard["battle_plan"]["position_strategy"]["risk_control"])
+        self.assertIn("持仓成本268.97美元", amzn_res.analysis_summary)
+        self.assertIn("246.00美元止损防线", amzn_res.analysis_summary)
+
+        # 6. Repair that stays ABOVE holding cost preserves trailing stop-profit wording
+        amd_ctx = {
+            "code": "AMD",
+            "today": {"close": 475.64, "ma5": 491.01, "ma10": 454.49, "ma20": 446.36},
+            "user_holding": {"is_held": True, "avg_cost": 420.33},
+        }
+        amd_res = AnalysisResult(
+            code="AMD",
+            name="AMD",
+            sentiment_score=62,
+            trend_prediction="震荡",
+            operation_advice="持有",
+            decision_type="hold",
+            report_language="zh",
+            dashboard={
+                "user_holding": {"is_held": True, "avg_cost": 420.33},
+                "core_conclusion": {
+                    "one_sentence": "以460.00美元移动停利保护线锁盈。",
+                },
+                "battle_plan": {
+                    "sniper_points": {
+                        "ideal_buy": "450.00美元",
+                        "secondary_buy": "446.36美元",
+                        "stop_loss": "460.00美元（移动停利保护线）",
+                        "take_profit": "515.64美元",
+                    },
+                },
+            },
+        )
+        validate_sniper_price_sanity(amd_res, amd_ctx, emit_log=False)
+        amd_repair_json = json.dumps(
+            {
+                "ideal_buy": "450.00美元",
+                "secondary_buy": "446.36美元",
+                "stop_loss": "426.00美元（移动停利保护线）",
+                "take_profit": "515.64美元",
+            },
+            ensure_ascii=False,
+        )
+        with patch.object(stub_analyzer, "generate_text", return_value=amd_repair_json):
+            repaired_amd = stub_analyzer.repair_inverted_sniper_points(amd_res, amd_ctx)
+        self.assertTrue(repaired_amd)
+        self.assertIn("426.00美元移动停利保护线", amd_res.dashboard["core_conclusion"]["one_sentence"])
 
 
 if __name__ == "__main__":

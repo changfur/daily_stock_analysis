@@ -5219,10 +5219,15 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 for key, val in candidate_points.items():
                     target_sp[key] = val
             new_risk_ctrl = parsed.get("risk_control")
-            if isinstance(new_risk_ctrl, str) and new_risk_ctrl.strip() and new_risk_ctrl.strip().upper() != "N/A":
+            risk_ctrl_replaced = bool(
+                isinstance(new_risk_ctrl, str) and new_risk_ctrl.strip() and new_risk_ctrl.strip().upper() != "N/A"
+            )
+            if risk_ctrl_replaced:
                 target_ps = target_bp.setdefault("position_strategy", {})
                 if isinstance(target_ps, dict):
                     target_ps["risk_control"] = new_risk_ctrl.strip()
+        else:
+            risk_ctrl_replaced = False
         new_has_pos = parsed.get("has_position")
         has_pos_replaced = bool(
             isinstance(new_has_pos, str) and new_has_pos.strip() and new_has_pos.strip().upper() != "N/A"
@@ -5242,6 +5247,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             and abs(float(old_stop_val) - float(new_stop_val)) > 1e-6
         ):
             old_f = float(old_stop_val)
+            new_f = float(new_stop_val)
             old_variant_set = {
                 f"{old_f:.2f}",
                 f"{old_f:.1f}",
@@ -5255,27 +5261,104 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             old_pat = re.compile(
                 r"(?<![0-9.,])(?:" + "|".join(re.escape(v) for v in old_num_variants) + r")(?![0-9.])"
             )
-            new_stop_fmt = f"{float(new_stop_val):.2f}"
-            stop_kw = ("止损", "止損", "stop", "防守", "防线", "防線", "风控", "風控")
+            new_stop_fmt = f"{new_f:.2f}"
+            stop_kw = (
+                "止损", "止損", "stop", "防守", "防线", "防線", "风控", "風控",
+                "保本线", "保本線", "成本线", "成本線", "breakeven", "break-even",
+                "停利", "止盈", "trailing",
+            )
             clause_split_re = re.compile(r"([，,；;。！？!?])")
 
-            def _sync_stop_clauses(text: str) -> str:
+            uh_info = (
+                result.dashboard.get("user_holding")
+                if isinstance(result.dashboard, dict) and isinstance(result.dashboard.get("user_holding"), dict)
+                else (context.get("user_holding") if isinstance(context, dict) else None)
+            )
+            avg_cost_val: Optional[float] = None
+            if isinstance(uh_info, dict) and uh_info.get("is_held"):
+                raw_cost = uh_info.get("avg_cost")
+                if isinstance(raw_cost, (int, float)) and math.isfinite(float(raw_cost)) and float(raw_cost) > 0:
+                    avg_cost_val = float(raw_cost)
+            stop_below_cost = (
+                new_f < avg_cost_val * 0.995
+                if avg_cost_val is not None
+                else new_f < old_f * 0.995
+            )
+            _below_cost_label_rules = (
+                (re.compile(r"(?:成本|保本)止损线"), "止损线"),
+                (re.compile(r"(?:成本|保本)止損線"), "止損線"),
+                (re.compile(r"(?:成本|保本)止损位"), "止损位"),
+                (re.compile(r"(?:成本|保本)止損位"), "止損位"),
+                (re.compile(r"(?:成本|保本)止损"), "止损"),
+                (re.compile(r"(?:成本|保本)止損"), "止損"),
+                (re.compile(r"(?:成本|保本)防线"), "止损防线"),
+                (re.compile(r"(?:成本|保本)防線"), "止損防線"),
+                (re.compile(r"(?:成本|保本)线(?=止损)"), "风控线"),
+                (re.compile(r"(?:成本|保本)線(?=止損)"), "風控線"),
+                (re.compile(r"(?:成本|保本)线"), "止损线"),
+                (re.compile(r"(?:成本|保本)線"), "止損線"),
+                (re.compile(r"移动停利(?:保护)?线"), "止损线"),
+                (re.compile(r"移動停利(?:保護)?線"), "止損線"),
+                (re.compile(r"移动停利(?:参考)?位"), "止损位"),
+                (re.compile(r"移動停利(?:參考)?位"), "止損位"),
+                (
+                    re.compile(
+                        r"\b(?:breakeven|break-even|cost[- ]basis)\s+(?:stop[- ]loss|stop|line|floor)\b",
+                        re.IGNORECASE,
+                    ),
+                    "stop-loss",
+                ),
+            )
+
+            def _clean_below_cost_labels(segment: str) -> str:
+                if not stop_below_cost:
+                    return segment
+                cleaned = segment
+                for pat, repl in _below_cost_label_rules:
+                    cleaned = pat.sub(repl, cleaned)
+                return cleaned
+
+            def _sync_stop_clauses(
+                text: str,
+                *,
+                replace_old_stop: bool = True,
+                clean_new_stop_clauses: bool = False,
+            ) -> str:
                 parts = clause_split_re.split(text)
                 rebuilt = []
                 for part in parts:
                     if part and any(kw in part.lower() for kw in stop_kw):
-                        rebuilt.append(old_pat.sub(new_stop_fmt, part))
+                        if replace_old_stop:
+                            updated, replaced_n = old_pat.subn(new_stop_fmt, part)
+                        else:
+                            updated, replaced_n = part, 0
+                        if replaced_n > 0 or (clean_new_stop_clauses and new_stop_fmt in updated):
+                            updated = _clean_below_cost_labels(updated)
+                        rebuilt.append(updated)
                     else:
                         rebuilt.append(part)
                 return "".join(rebuilt)
 
             if isinstance(target_bp, dict):
+                target_sp = target_bp.get("sniper_points")
+                if isinstance(target_sp, dict) and isinstance(target_sp.get("stop_loss"), str):
+                    target_sp["stop_loss"] = _clean_below_cost_labels(target_sp["stop_loss"])
+                target_ps = target_bp.get("position_strategy")
+                if isinstance(target_ps, dict) and isinstance(target_ps.get("risk_control"), str) and target_ps["risk_control"].strip():
+                    target_ps["risk_control"] = _sync_stop_clauses(
+                        target_ps["risk_control"],
+                        replace_old_stop=not risk_ctrl_replaced,
+                        clean_new_stop_clauses=risk_ctrl_replaced,
+                    )
                 checklist_items = target_bp.get("action_checklist")
                 if isinstance(checklist_items, list):
                     synced_checklist = []
                     for item in checklist_items:
                         if isinstance(item, str) and any(kw in item.lower() for kw in stop_kw):
-                            synced_checklist.append(old_pat.sub(new_stop_fmt, item))
+                            updated_item, replaced_n = old_pat.subn(new_stop_fmt, item)
+                            if replaced_n > 0:
+                                updated_item = _clean_below_cost_labels(updated_item)
+                            synced_checklist.append(updated_item)
                         else:
                             synced_checklist.append(item)
                     target_bp["action_checklist"] = synced_checklist
@@ -5290,10 +5373,13 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                     no_pos = target_pa.get("no_position")
                     if isinstance(no_pos, str) and no_pos.strip():
                         target_pa["no_position"] = _sync_stop_clauses(no_pos)
-                    if not has_pos_replaced:
-                        has_pos = target_pa.get("has_position")
-                        if isinstance(has_pos, str) and has_pos.strip():
-                            target_pa["has_position"] = _sync_stop_clauses(has_pos)
+                    has_pos = target_pa.get("has_position")
+                    if isinstance(has_pos, str) and has_pos.strip():
+                        target_pa["has_position"] = _sync_stop_clauses(
+                            has_pos,
+                            replace_old_stop=not has_pos_replaced,
+                            clean_new_stop_clauses=has_pos_replaced,
+                        )
 
             existing_summary = getattr(result, "analysis_summary", None)
             if isinstance(existing_summary, str) and existing_summary.strip():

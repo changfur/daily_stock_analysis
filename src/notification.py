@@ -1567,12 +1567,10 @@ class NotificationService(
                 # ========== 核心结论 ==========
                 core = dashboard.get('core_conclusion', {}) if dashboard else {}
                 one_sentence = core.get('one_sentence', result.analysis_summary)
+                pos_advice = core.get('position_advice', {}) if isinstance(core, dict) else {}
                 if (
                     isinstance(one_sentence, str)
                     and one_sentence.strip().lower() in {"观望", "觀望", "watch", "관망"}
-                    and isinstance(getattr(result, "analysis_summary", None), str)
-                    and result.analysis_summary.strip()
-                    and result.analysis_summary.strip().lower() not in {"观望", "觀望", "watch", "관망"}
                 ):
                     caution_prefix = (
                         "[Cautious market] "
@@ -1582,17 +1580,45 @@ class NotificationService(
                     phase_dec = dashboard.get("phase_decision") if isinstance(dashboard, dict) else None
                     lims = phase_dec.get("data_limitations") if isinstance(phase_dec, dict) else None
                     was_market_softened = isinstance(lims, list) and any(
-                        any(k in str(item) for k in ("大盘环境偏谨慎", "Market context is conservative", "시장 환경이 신중"))
+                        any(
+                            k in str(item).lower()
+                            for k in (
+                                "大盘环境偏谨慎",
+                                "market context is conservative",
+                                "시장 환경이 보수적",
+                                "시장 환경이 신중",
+                            )
+                        )
                         for item in lims
                     )
-                    sum_text = result.analysis_summary.strip()
-                    one_sentence = (
-                        f"{caution_prefix}{sum_text}"
-                        if (was_market_softened and not sum_text.startswith(caution_prefix))
-                        else sum_text
-                    )
+                    if was_market_softened:
+                        softened_fallback = (
+                            str(pos_advice.get("no_position") or "").strip()
+                            if isinstance(pos_advice, dict)
+                            else ""
+                        )
+                        if not softened_fallback:
+                            softened_fallback = (
+                                "Buy signal softened to Watch; hold off on new entries until market risk eases."
+                                if report_language == "en"
+                                else (
+                                    "매수 신호가 관망으로 완화되었습니다. 시장 위험 완화 전까지 신규 진입을 보류하세요."
+                                    if report_language == "ko"
+                                    else "原买入信号已软化为观望，暂不开新仓，等待风险缓解或确认信号。"
+                                )
+                            )
+                        one_sentence = (
+                            softened_fallback
+                            if softened_fallback.startswith(caution_prefix)
+                            else f"{caution_prefix}{softened_fallback}"
+                        )
+                    elif (
+                        isinstance(getattr(result, "analysis_summary", None), str)
+                        and result.analysis_summary.strip()
+                        and result.analysis_summary.strip().lower() not in {"观望", "觀望", "watch", "관망"}
+                    ):
+                        one_sentence = result.analysis_summary.strip()
                 time_sense = core.get('time_sensitivity', labels['default_time_sensitivity'])
-                pos_advice = core.get('position_advice', {})
 
                 report_lines.extend([
                     f"### 📌 {labels['core_conclusion_heading']}",
@@ -3042,14 +3068,48 @@ class NotificationService(
                 "wait", "hold", "buy", "sell", "watch", "reduce",
             }
             if not raw_one or raw_one.lower() in bare_labels:
-                fallback_sum = (
-                    str(r.analysis_summary or "")
-                    .replace("*", "")
-                    .replace("`", "")
-                    .replace("\n", " ")
-                    .strip()
+                phase_dec = dash.get("phase_decision") if isinstance(dash, dict) else None
+                lims = phase_dec.get("data_limitations") if isinstance(phase_dec, dict) else None
+                was_market_softened = isinstance(lims, list) and any(
+                    any(
+                        k in str(item).lower()
+                        for k in (
+                            "大盘环境偏谨慎",
+                            "market context is conservative",
+                            "시장 환경이 보수적",
+                            "시장 환경이 신중",
+                        )
+                    )
+                    for item in lims
                 )
-                one_sent = fallback_sum or raw_one
+                if was_market_softened:
+                    pos_adv = core.get("position_advice") if isinstance(core, dict) else None
+                    caution_prefix = "[Cautious market] " if en else "【大盘偏谨慎】"
+                    softened_txt = (
+                        str(pos_adv.get("no_position") or "").strip()
+                        if isinstance(pos_adv, dict)
+                        else ""
+                    )
+                    if not softened_txt:
+                        softened_txt = (
+                            "Buy signal softened to Watch; hold off on new entries."
+                            if en
+                            else "原买入信号已软化为观望，暂不开新仓，等待风险缓解或确认信号。"
+                        )
+                    one_sent = (
+                        softened_txt
+                        if softened_txt.startswith(caution_prefix)
+                        else f"{caution_prefix}{softened_txt}"
+                    )
+                else:
+                    fallback_sum = (
+                        str(r.analysis_summary or "")
+                        .replace("*", "")
+                        .replace("`", "")
+                        .replace("\n", " ")
+                        .strip()
+                    )
+                    one_sent = fallback_sum or raw_one
             else:
                 one_sent = raw_one
             if len(one_sent) > 90:

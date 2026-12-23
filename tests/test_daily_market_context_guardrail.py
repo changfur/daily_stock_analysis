@@ -44,6 +44,7 @@ def _result() -> AnalysisResult:
 
 def test_conservative_market_context_softens_aggressive_buy() -> None:
     result = _result()
+    result.dashboard["core_conclusion"]["signal_type"] = "🟢买入信号"
 
     adjustments = apply_daily_market_context_guardrail(
         result,
@@ -66,7 +67,8 @@ def test_conservative_market_context_softens_aggressive_buy() -> None:
     assert result.dashboard["decision_type"] == "hold"
     assert result.dashboard["sentiment_score"] == 52
     core = result.dashboard["core_conclusion"]
-    assert core["one_sentence"] == result.operation_advice
+    assert core["signal_type"] == "🟡持有观望"
+    assert core["one_sentence"] == "【大盘偏谨慎】原买入信号已软化为观望，暂不开新仓，等待风险缓解或确认信号。"
     assert core["position_advice"] == {
         "no_position": "大盘环境偏谨慎，暂不开新仓，等待风险缓解或确认信号。",
         "has_position": "仅保留小仓观察，暂不扩大仓位；若跌破风控位优先降低仓位。",

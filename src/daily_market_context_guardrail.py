@@ -138,6 +138,28 @@ def apply_daily_market_context_guardrail(
     return adjustments
 
 
+def _softened_signal_type(language: str) -> str:
+    if language == "en":
+        return "🟡Hold and Watch"
+    if language == "ko":
+        return "🟡보유 관망"
+    return "🟡持有观望"
+
+
+def _softened_one_sentence(language: str) -> str:
+    if language == "en":
+        return (
+            "[Cautious market] Buy signal softened to Watch; hold off on new entries "
+            "until market risk eases or confirmation appears."
+        )
+    if language == "ko":
+        return (
+            "[시장 신중] 매수 신호가 관망으로 완화되었습니다. "
+            "시장 위험 완화 또는 확인 신호 전까지 신규 진입을 보류하세요."
+        )
+    return "【大盘偏谨慎】原买入信号已软化为观望，暂不开新仓，等待风险缓解或确认信号。"
+
+
 def _sync_softened_dashboard_fields(
     dashboard: dict[str, Any],
     *,
@@ -153,15 +175,17 @@ def _sync_softened_dashboard_fields(
     uh = dashboard.get("user_holding")
     has_personal_holding = isinstance(uh, Mapping) and bool(uh.get("is_held"))
     caution_prefix = "[Cautious market] " if language == "en" else ("【大盘偏谨慎】" if language == "zh" else "[시장 신중] ")
+    softened_one = _softened_one_sentence(language)
 
     core = dashboard.get("core_conclusion")
     if isinstance(core, dict):
+        core["signal_type"] = _softened_signal_type(language)
         if has_personal_holding:
             orig_one = str(core.get("one_sentence") or "").strip()
             core["one_sentence"] = (
                 orig_one
                 if orig_one.startswith(caution_prefix)
-                else (f"{caution_prefix}{orig_one}" if orig_one else softened_advice)
+                else (f"{caution_prefix}{orig_one}" if orig_one else softened_one)
             )
             pos_adv = core.get("position_advice")
             softened_pos = _softened_position_advice(language)
@@ -176,7 +200,7 @@ def _sync_softened_dashboard_fields(
             else:
                 core["position_advice"] = softened_pos
         else:
-            core["one_sentence"] = softened_advice
+            core["one_sentence"] = softened_one
             core["position_advice"] = _softened_position_advice(language)
 
     battle_plan = dashboard.get("battle_plan")
