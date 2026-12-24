@@ -1082,6 +1082,82 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
             )
         self.assertEqual(enhanced_existing["yesterday"]["date"], "2026-11-12")
 
+    def test_postmarket_finalized_bar_ignores_dateless_realtime_overlay_and_aligns_pct_chg(self) -> None:
+        """Run #52 regression: post-market bar matching session_date stays finalized when
+        yfinance fast_info omits quote_date/amount and reports drifted pre_close/change_pct."""
+        now_post = datetime(2026, 12, 23, 17, 38, tzinfo=ZoneInfo("America/New_York"))
+        phase = build_market_phase_context(market="us", current_time=now_post).to_dict()
+        stored_ctx = {
+            "code": "AMZN",
+            "date": "2026-12-23",
+            "today": {
+                "code": "AMZN",
+                "date": "2026-12-23",
+                "open": 273.10,
+                "high": 273.30,
+                "low": 270.01,
+                "close": 273.24,
+                "volume": 22760861.0,
+                "amount": 6219177437.37,
+                "pct_chg": 1.34,  # Yahoo history missed 2026-12-22 and computed vs 12-21
+                "ma5": 267.90,
+                "ma10": 259.62,
+                "ma20": 258.20,
+                "data_source": "YfinanceFetcher",
+            },
+            "yesterday": {
+                "code": "AMZN",
+                "date": "2026-12-22",
+                "close": 272.83,
+                "volume": 39931937.0,
+            },
+        }
+        dateless_quote = UnifiedRealtimeQuote(
+            code="AMZN",
+            name="Amazon.com, Inc.",
+            source=RealtimeSource.YFINANCE,
+            price=273.24,
+            change_pct=0.01,
+            change_amount=0.04,
+            volume=22760861,
+            amount=None,
+            open_price=273.10,
+            high=273.30,
+            low=270.01,
+            pre_close=273.20,
+            quote_date=None,
+        )
+        trend = self._kr_005930_trend()
+        trend.code = "AMZN"
+        trend.current_price = 273.24
+        trend.ma5 = 267.90
+        trend.ma10 = 259.62
+        trend.ma20 = 258.20
+
+        with patch("src.core.pipeline.get_market_now", return_value=now_post):
+            enhanced = self.pipeline._enhance_context(
+                stored_ctx,
+                dateless_quote,
+                None,
+                trend,
+                stock_name="Amazon.com, Inc.",
+                fundamental_context={"status": "not_supported"},
+                market_phase_context=phase,
+            )
+
+        # Must preserve finalized daily bar (no intraday_realtime_overlay, amount intact, pct_chg aligned)
+        self.assertEqual(enhanced["today"]["data_source"], "YfinanceFetcher")
+        self.assertNotIn("is_estimated", enhanced["today"])
+        self.assertAlmostEqual(enhanced["today"]["amount"], 6219177437.37, places=2)
+        self.assertEqual(enhanced["today"]["pct_chg"], 0.15)
+
+        snapshot = GeminiAnalyzer.__new__(GeminiAnalyzer)._build_market_snapshot(enhanced)
+        self.assertEqual(snapshot["close"], "273.24")
+        self.assertEqual(snapshot["prev_close"], "272.83")
+        self.assertEqual(snapshot["change_amount"], "0.41")
+        self.assertEqual(snapshot["pct_chg"], "0.15%")
+        self.assertNotEqual(snapshot["amount"], "N/A")
+
 
 if __name__ == "__main__":
     unittest.main()

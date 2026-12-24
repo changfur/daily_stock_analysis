@@ -1673,11 +1673,26 @@ class StockAnalysisPipeline:
                     and bool(orig_today_date)
                     and (
                         (bool(quote_date_str) and orig_today_date >= quote_date_str)
+                        or (not quote_date_str and bool(session_date) and orig_today_date >= session_date)
                         or (phase_ctx.get('is_trading_day') is False and not quote_date_str)
                     )
                 )
                 if daily_bar_already_finalized:
                     finalized_today = dict(orig_today)
+                    if yesterday_close not in (None, 0):
+                        try:
+                            c_val = float(finalized_today['close'])
+                            y_val = float(yesterday_close)
+                            if (
+                                c_val == c_val
+                                and y_val == y_val
+                                and y_val > 0
+                                and c_val not in (float('inf'), float('-inf'))
+                                and y_val not in (float('inf'), float('-inf'))
+                            ):
+                                finalized_today['pct_chg'] = round((c_val - y_val) / y_val * 100.0, 2)
+                        except (TypeError, ValueError, ZeroDivisionError):
+                            pass
                     finalized_today.setdefault('ma5', trend_result.ma5)
                     finalized_today.setdefault('ma10', trend_result.ma10)
                     finalized_today.setdefault('ma20', trend_result.ma20)

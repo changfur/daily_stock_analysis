@@ -7986,6 +7986,7 @@ Output the complete Decision Dashboard in JSON format."""
 
         amplitude = None
         change_amount = None
+        pct_chg = today.get('pct_chg')
         if prev_close not in (None, 0) and high is not None and low is not None:
             try:
                 amplitude = (float(high) - float(low)) / float(prev_close) * 100
@@ -7993,8 +7994,13 @@ Output the complete Decision Dashboard in JSON format."""
                 amplitude = None
         if prev_close is not None and close is not None:
             try:
-                change_amount = float(close) - float(prev_close)
-            except (TypeError, ValueError):
+                c_val = float(close)
+                p_val = float(prev_close)
+                if math.isfinite(c_val) and math.isfinite(p_val):
+                    change_amount = c_val - p_val
+                    if p_val > 0:
+                        pct_chg = (change_amount / p_val) * 100.0
+            except (TypeError, ValueError, ZeroDivisionError):
                 change_amount = None
 
         snapshot = {
@@ -8004,7 +8010,7 @@ Output the complete Decision Dashboard in JSON format."""
             "high": self._format_price(high),
             "low": self._format_price(low),
             "prev_close": self._format_price(prev_close),
-            "pct_chg": self._format_percent(today.get('pct_chg')),
+            "pct_chg": self._format_percent(pct_chg),
             "change_amount": self._format_price(change_amount),
             "amplitude": self._format_percent(amplitude),
             "volume": self._format_volume(today.get('volume')),
