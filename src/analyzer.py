@@ -105,7 +105,11 @@ from src.report_language import (
     localize_trend_prediction,
     normalize_report_language,
 )
-from src.schemas.decision_action import build_action_fields, normalize_decision_action
+from src.schemas.decision_action import (
+    build_action_fields,
+    is_explicitly_unheld,
+    normalize_decision_action,
+)
 from src.schemas.decision_scale import (
     CANONICAL_DECISION_SCALE_PROMPT_EN,
     CANONICAL_DECISION_SCALE_PROMPT_ZH,
@@ -2663,6 +2667,7 @@ def populate_decision_action_fields(
             }
         ),
         align_with_score=align_with_score,
+        is_unheld=is_explicitly_unheld(result),
     )
     result.action = fields["action"]
     result.action_label = fields["action_label"]

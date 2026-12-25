@@ -431,3 +431,95 @@ def test_display_helpers_preserve_neutral_action_when_guardrail_was_applied() ->
     assert display_action_fields_for_result(result) == {"action": "hold", "action_label": "Hold"}
     assert display_operation_advice_for_result(result) == "Hold"
     assert display_decision_type_for_result(result) == "hold"
+
+
+def test_build_action_fields_normalizes_add_to_buy_when_unheld() -> None:
+    assert build_action_fields(
+        operation_advice="买入",
+        explicit_action="add",
+        report_language="zh",
+        sentiment_score=65,
+        is_unheld=True,
+    ) == {"action": "buy", "action_label": "买入"}
+
+    assert build_action_fields(
+        operation_advice="Add",
+        explicit_action="add",
+        report_language="en",
+        sentiment_score=68,
+        is_unheld=True,
+    ) == {"action": "buy", "action_label": "Buy"}
+
+    assert build_action_fields(
+        operation_advice="加仓",
+        explicit_action="add",
+        report_language="zh",
+        sentiment_score=68,
+        is_unheld=False,
+    ) == {"action": "add", "action_label": "加仓"}
+
+
+def test_unheld_add_normalizes_to_buy_across_display_analyzer_and_signal_extractor() -> None:
+    from src.analyzer import AnalysisResult, populate_decision_action_fields
+    from src.schemas.decision_action import is_explicitly_unheld
+    from src.services.decision_signal_extractor import resolve_decision_signal_action_fields
+
+    unheld_result = AnalysisResult(
+        code="SPCX",
+        name="SPCX",
+        sentiment_score=65,
+        trend_prediction="看多",
+        operation_advice="买入",
+        decision_type="buy",
+        action="add",
+        action_label="加仓",
+        report_language="zh",
+        dashboard={"user_holding": {"configured": True, "is_held": False}},
+    )
+    assert is_explicitly_unheld(unheld_result) is True
+    assert is_explicitly_unheld({"dashboard": {"user_holding": {"configured": True, "is_held": False}}}) is True
+    assert display_action_fields_for_result(unheld_result) == {"action": "buy", "action_label": "买入"}
+    assert display_operation_advice_for_result(unheld_result) == "买入"
+    assert resolve_decision_signal_action_fields(unheld_result, report_type="detailed") == {
+        "action": "buy",
+        "action_label": "买入",
+    }
+
+    populate_decision_action_fields(unheld_result, explicit_action="add")
+    assert unheld_result.action == "buy"
+    assert unheld_result.action_label == "买入"
+
+    held_result = AnalysisResult(
+        code="AAPL",
+        name="Apple",
+        sentiment_score=75,
+        trend_prediction="看多",
+        operation_advice="加仓",
+        decision_type="buy",
+        action="add",
+        action_label="加仓",
+        report_language="zh",
+        dashboard={"user_holding": {"configured": True, "is_held": True, "avg_cost": 200.0}},
+    )
+    assert is_explicitly_unheld(held_result) is False
+    assert display_action_fields_for_result(held_result) == {"action": "add", "action_label": "加仓"}
+    assert resolve_decision_signal_action_fields(held_result, report_type="detailed") == {
+        "action": "add",
+        "action_label": "加仓",
+    }
+
+    unconfigured_result = AnalysisResult(
+        code="NVDA",
+        name="NVIDIA",
+        sentiment_score=75,
+        trend_prediction="看多",
+        operation_advice="加仓",
+        decision_type="buy",
+        action="add",
+        action_label="加仓",
+        report_language="zh",
+        dashboard={},
+    )
+    assert is_explicitly_unheld(unconfigured_result) is False
+    assert display_action_fields_for_result(unconfigured_result) == {"action": "add", "action_label": "加仓"}
+

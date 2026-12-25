@@ -43,18 +43,20 @@ logger = logging.getLogger(__name__)
 
 _LEGACY_ANALYZER_BACKEND_ID = "legacy_analyzer"
 
+_HEADING_PREFIX = r"###[ \t]*(?:[^\w\u4e00-\u9fff\n]+[ \t]*)?"
+
 _ENGLISH_SECTION_PATTERNS = {
-    "market_summary": r"###\s*(?:1\.\s*)?Market Summary",
-    "index_commentary": r"###\s*(?:2\.\s*)?(?:Index Commentary|Major Indices)",
-    "sector_highlights": r"###\s*(?:4\.\s*)?(?:Sector Highlights|Sector/Theme Highlights)",
+    "market_summary": rf"{_HEADING_PREFIX}(?:1\.[ \t]*)?Market Summary",
+    "index_commentary": rf"{_HEADING_PREFIX}(?:2\.[ \t]*)?(?:Index Commentary|Major Indices)",
+    "sector_highlights": rf"{_HEADING_PREFIX}(?:4\.[ \t]*)?(?:Sector Highlights|Sector/Theme Highlights)",
 }
 
 _CHINESE_SECTION_PATTERNS = {
-    "market_summary": r"###\s*一、(?:盘面总览|市场总结)",
-    "index_commentary": r"###\s*二、(?:指数结构|指数点评|主要指数)",
-    "sector_highlights": r"###\s*三、(?:板块主线|热点解读|板块表现)",
-    "funds_sentiment": r"###\s*四、(?:资金与情绪|资金动向)",
-    "news_catalysts": r"###\s*五、(?:消息催化|后市展望)",
+    "market_summary": rf"{_HEADING_PREFIX}一、(?:盘面总览|市场总结)",
+    "index_commentary": rf"{_HEADING_PREFIX}二、(?:指数结构|指数点评|主要指数)",
+    "sector_highlights": rf"{_HEADING_PREFIX}三、(?:板块主线|热点解读|板块表现)",
+    "funds_sentiment": rf"{_HEADING_PREFIX}四、(?:资金与情绪|资金动向)",
+    "news_catalysts": rf"{_HEADING_PREFIX}五、(?:消息催化|后市展望)",
 }
 
 
@@ -1402,8 +1404,15 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         else:
             # No next heading — append at end
             insert_pos = len(text)
-        # Insert the block before the next heading, with spacing
-        return text[:insert_pos].rstrip() + '\n\n' + block + '\n\n' + text[insert_pos:].lstrip('\n')
+        before = text[:insert_pos].rstrip()
+        after = text[insert_pos:].lstrip('\n')
+        divider_match = re.search(r'\n[ \t]*(?:---+|___+|\*\*\*+)[ \t]*$', before)
+        if divider_match:
+            divider = divider_match.group(0).lstrip('\n')
+            before = before[:divider_match.start()].rstrip()
+            after = f"{divider}\n\n{after}" if after else divider
+        # Insert the block before the divider/next heading, with spacing
+        return before + '\n\n' + block + '\n\n' + after
 
     def _build_stats_block(self, overview: MarketOverview) -> str:
         """Build market statistics block."""

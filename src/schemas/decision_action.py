@@ -374,6 +374,7 @@ def build_action_fields(
     sentiment_score: Any = None,
     guardrail_reason: Any = None,
     align_with_score: bool = False,
+    is_unheld: bool = False,
 ) -> DecisionActionFields:
     """Build optional public action fields without mutating legacy contracts."""
 
@@ -394,6 +395,9 @@ def build_action_fields(
         score_action = action_for_score(sentiment_score)
         if score_action in _ACTION_VALUES:
             action = score_action  # type: ignore[assignment]
+
+    if action == "add" and is_unheld:
+        action = "buy"
 
     return {
         "action": action,
@@ -421,6 +425,7 @@ def display_action_fields(
     report_language: Optional[str] = "zh",
     sentiment_score: Any = None,
     guardrail_reason: Any = None,
+    is_unheld: bool = False,
 ) -> DecisionActionFields:
     """Resolve one canonical action for every public display surface."""
 
@@ -435,6 +440,7 @@ def display_action_fields(
         sentiment_score=sentiment_score,
         guardrail_reason=guardrail_reason,
         align_with_score=True,
+        is_unheld=is_unheld,
     )
 
 
@@ -452,7 +458,20 @@ def _display_result_kwargs(
         "report_language": report_language or getattr(result, "report_language", "zh"),
         "sentiment_score": getattr(result, "sentiment_score", None),
         "guardrail_reason": _result_guardrail_reason(result),
+        "is_unheld": is_explicitly_unheld(result),
     }
+
+
+def is_explicitly_unheld(result: Any) -> bool:
+    """Return True when MY_HOLDINGS is configured and marks ``result`` as not currently held."""
+
+    if isinstance(result, dict):
+        dash = result.get("dashboard")
+        uh = dash.get("user_holding") if isinstance(dash, dict) else result.get("user_holding")
+    else:
+        dash = getattr(result, "dashboard", None)
+        uh = dash.get("user_holding") if isinstance(dash, dict) else None
+    return isinstance(uh, dict) and bool(uh.get("configured")) and not bool(uh.get("is_held"))
 
 
 def display_action_fields_for_result(

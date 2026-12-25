@@ -4289,6 +4289,105 @@ Index text.
         assert f"- **Guidance**: {snapshot['guidance']}" in result
         assert "- **Breadth**:" not in result
 
+    def test_inject_data_into_review_matches_emoji_prefixed_chinese_headings_before_divider(self):
+        from src.core.market_profile import TW_PROFILE
+        from src.market_analyzer import MarketIndex, MarketOverview
+
+        ma = self._make_market_analyzer_with_mock_generate_text(return_value="review")
+        ma.region = "tw"
+        ma.profile = TW_PROFILE
+        ma.config.report_language = "zh"
+        overview = MarketOverview(
+            date="2026-12-24",
+            indices=[
+                MarketIndex(
+                    code="TWII",
+                    name="台湾加权",
+                    current=33131.65,
+                    change_pct=0.05,
+                    open=33200.0,
+                    high=33300.0,
+                    low=33050.0,
+                    amplitude=0.75,
+                    amount=510000000000.0,
+                )
+            ],
+            up_count=520,
+            down_count=410,
+            flat_count=85,
+            limit_up_count=12,
+            limit_down_count=3,
+            total_amount=5100.0,
+            tw_stats_date="2026-12-24",
+            tw_institutional={
+                "date_iso": "2026-12-24",
+                "foreign_net_twd": 12_300_000_000,
+                "trust_net_twd": 2_100_000_000,
+                "dealer_net_twd": -3_400_000_000,
+                "total_net_twd": 11_000_000_000,
+            },
+        )
+        review = """## 2026-12-24 台股市场复盘
+
+### 🏛️ 一、盘面总览
+台股震荡小涨。
+
+---
+
+### 📈 二、指数结构
+加权指数窄幅整理。
+
+---
+
+### 🎯 三、板块主线
+电子权值稳盘。
+"""
+
+        result = ma._inject_data_into_review(review, overview)
+
+        assert "| 集中市场指标（TWSE） | 数值 | 观察 |" in result
+        assert "| 三大法人（TWSE） | 买卖超（亿新台币） | 备注 |" in result
+        assert "| 台湾加权 | 33131.65 |" in result
+        # Injected tables must appear inside their respective section, BEFORE the trailing '---' divider
+        sec1_body, rest = result.split("### 📈 二、指数结构", 1)
+        assert sec1_body.index("| 集中市场指标（TWSE） | 数值 | 观察 |") < sec1_body.index("\n---")
+        assert sec1_body.index("| 三大法人（TWSE） | 买卖超（亿新台币） | 备注 |") < sec1_body.index("\n---")
+        sec2_body, _ = rest.split("### 🎯 三、板块主线", 1)
+        assert sec2_body.index("| 台湾加权 | 33131.65 |") < sec2_body.index("\n---")
+
+    def test_inject_data_into_review_matches_emoji_prefixed_english_headings_before_divider(self):
+        from src.core.market_profile import US_PROFILE
+        from src.market_analyzer import MarketIndex, MarketOverview
+
+        ma = self._make_market_analyzer_with_mock_generate_text(return_value="review")
+        ma.region = "us"
+        ma.profile = US_PROFILE
+        ma.config.report_language = "en"
+        overview = MarketOverview(
+            date="2026-12-24",
+            indices=[MarketIndex(code="SPX", name="S&P 500", current=6100.0, change_pct=0.45)],
+        )
+        review = """## 2026-12-24 US Market Recap
+
+### 📊 1. Market Summary
+Broad indices edged higher.
+
+---
+
+### 📈 2. Index Commentary
+Large caps led gains.
+
+---
+"""
+
+        result = ma._inject_data_into_review(review, overview)
+
+        assert "- **Market Signal**:" in result
+        assert "| S&P 500 | 6100.00 |" in result
+        sec1_body, sec2_body = result.split("### 📈 2. Index Commentary", 1)
+        assert sec1_body.index("- **Market Signal**:") < sec1_body.index("\n---")
+        assert sec2_body.index("| S&P 500 | 6100.00 |") < sec2_body.index("\n---")
+
     @pytest.mark.parametrize(
         ("region", "profile_name", "index_code", "index_name"),
         [

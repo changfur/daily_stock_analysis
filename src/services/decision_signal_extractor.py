@@ -11,7 +11,11 @@ from data_provider.base import normalize_stock_code
 
 from src.analyzer import AnalysisResult
 from src.core.trading_calendar import get_market_for_stock
-from src.schemas.decision_action import build_action_fields, normalize_decision_action
+from src.schemas.decision_action import (
+    build_action_fields,
+    is_explicitly_unheld,
+    normalize_decision_action,
+)
 from src.schemas.decision_scale import (
     CANONICAL_DECISION_SCALE_VERSION,
     action_for_score,
@@ -201,6 +205,7 @@ def resolve_decision_signal_action_fields(
         sentiment_score=score,
         guardrail_reason=guardrail_reason,
         align_with_score=True,
+        is_unheld=is_explicitly_unheld(result),
     )
 
 

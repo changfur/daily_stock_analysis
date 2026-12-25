@@ -15,7 +15,7 @@ from src.config import Config
 from src.data.stock_index_loader import resolve_index_stock_code
 from src.market_phase_summary import rebuild_market_phase_summary_for_stock_code
 from src.report_language import get_localized_stock_name, normalize_report_language
-from src.schemas.decision_action import build_action_fields
+from src.schemas.decision_action import build_action_fields, is_explicitly_unheld
 from src.services.analysis_service import asset_type_from_canonical_code
 from src.services.empty_news import empty_news_disclosure_from_stored
 from src.utils.data_processing import (
@@ -233,6 +233,7 @@ def build_analysis_report_payload(
         ),
         guardrail_reason=extract_guardrail_reason(raw_result_data),
         align_with_score=True,
+        is_unheld=is_explicitly_unheld(raw_result_data),
     )
 
     summary: Dict[str, Any] = {
